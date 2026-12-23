@@ -1,12 +1,230 @@
 # QueueGuard AI architecture
 
-These are design constraints. Implementation has not started.
+## Phase 1 runtime
 
-| State | Planned source of truth |
-| --- | --- |
-| Durable job records | PostgreSQL |
-| Queue coordination and live execution state | Redis |
+src/main/api.ts validates environment settings, creates a Pino logger, starts the HTTP listener and handles SIGINT/SIGTERM. src/adapters/http/app.ts builds an independently testable Express app. Request correlation precedes Helmet, CORS and JSON parsing so parser failures also carry IDs. The error adapter exposes controlled messages. Access logs omit bodies, URLs and headers. Shutdown marks readiness false, stops accepting connections and drains until the configured deadline, then closes remaining HTTP connections.
 
-Document ownership, transitions and recovery for each new state when introduced. Cross-store failure recovery remains undecided.
+Compose supplies independent local stores. Neither store participates in HTTP readiness yet. Add a bounded database probe when the API becomes dependent on PostgreSQL. All queue, persistence and AI sections below remain design targets.
 
-The processing target is at least once. Repeated delivery is possible, so side effects need idempotency protections. AI recovery suggestions require validation and cannot run arbitrary commands or automatically change infrastructure.
+Phase 0 design. The service accepts named, one-shot jobs for registered handlers. Delivery is at least once while attempts remain and dependencies recover. Repeated effects are possible. See [decisions](DECISIONS.md), [contracts](API.md) and [verification](TESTING.md).
+
+## Boundaries
+
+```mermaid
+flowchart LR
+  Client --> API[Express API]
+  API --> Producer
+  Producer --> PG[(PostgreSQL)]
+  API --> Recovery
+  Recovery --> PG
+  PG --> Dispatcher[Outbox dispatcher]
+  Dispatcher --> Queue[Custom queue and Lua]
+  Scheduler --> Queue
+  Scheduler --> PG
+  Queue --> Redis[(Redis)]
+  Worker --> Queue
+  Worker --> Retry[Retry policy]
+  Worker --> PG
+  Worker --> Handler
+  PG --> Monitor[Monitoring and analytics]
+  Redis --> Monitor
+  PG --> Analysis[DLQ analysis]
+  Analysis --> Model[AI provider]
+  Analysis --> PG
+  Dispatcher --> Bus[Redis Pub/Sub]
+  Bus --> Gateway[Socket.IO gateway]
+  Gateway --> Client
+```
+
+The Express API authenticates, validates and delegates. The producer accepts work on database commit. Workers reserve only when a handler slot is free. The scheduler runs dispatch, due promotion, expiry scans and reconciliation in separate bounded loops. Retry is a shared pure policy used by workers and the expiry scanner. The dead letter queue (DLQ) is a database view over dead jobs with immutable failure history. Recovery requires an operator. Analysis runs separately so a model outage cannot stall dispatch.
+
+## Target repository
+
+Proposed paths only. Braces list siblings. Each process composes its own adapters. Domain modules depend on typed ports. Only adapters import Prisma, Redis clients or provider SDKs.
+
+```text
+/
+  AGENTS.md README.md package.json package-lock.json tsconfig.json eslint.config.js vitest.config.ts .env.example
+  docs/{ARCHITECTURE,API,DECISIONS,PROGRESS,TESTING}.md
+  prisma/{schema.prisma,migrations/}
+  src/
+    main/{api,worker,scheduler,analysis}.ts
+    config/{env,limits}.ts
+    domain/{job,attempt,transitions,retry,recovery,events}.ts
+    ports/{store,queue,clock,handler,model,publisher}.ts
+    services/{producer,dispatch,execute,schedule,reconcile,deadLetters,analyze,recover,analytics}.ts
+    handlers/{registry,context}.ts
+    adapters/
+      http/{app,routes,schemas,auth,limits,errors}.ts
+      socket/{gateway,rooms}.ts
+      postgres/{client,jobs,attempts,outbox,effects,metrics,audit}.ts
+      redis/{client,queue,pubsub,heartbeat}.ts
+      redis/lua/{project,promote,claim,renew,release}.lua
+      ai/{provider,redact,schema}.ts
+    shared/{logging,telemetry,shutdown,errors}.ts
+  tests/{unit,integration,contract,concurrency,faults,e2e,fixtures}/
+```
+
+Use Node.js LTS and strict TypeScript. Pin compatible versions during implementation. Zod validates configuration, HTTP, sockets, job payloads by handler version, stored messages and model output.
+
+## Lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> scheduled
+  [*] --> queued
+  scheduled --> queued
+  retry_wait --> queued
+  queued --> running
+  running --> succeeded
+  running --> retry_wait
+  running --> dead
+  scheduled --> cancelled
+  queued --> cancelled
+  retry_wait --> cancelled
+  succeeded --> [*]
+  cancelled --> [*]
+  dead --> [*]
+```
+
+These are all durable transitions. Use database time. Future submissions start scheduled. A due scanner locks indexed rows in small batches with SKIP LOCKED and promotes only due rows. Cancellation locks and checks the same row. Running jobs cannot be cancelled. A reservation has no durable state until admission. Success requires a live owner. Failure or expiry follows retry policy. Replay creates a new job linked to the dead parent, leaving the original terminal.
+
+Every transition locks the job, checks expected state and version, increments version, updates attempt data and inserts an event in one short Prisma transaction. Never hold locks across remote calls. Use a consistent job then attempt lock order. Retry transient transaction conflicts with bounded jitter and reread after unknown commit outcomes.
+
+## PostgreSQL logical schema
+
+UUID primary keys unless specified. Times are timestamptz in UTC. Fields required unless marked ?. All tenant-owned references enforce matching tenant via composite foreign keys to unique (tenant,id). Index referencing columns. Use SQL migrations for partial indexes and checks. No cascading deletion of execution history.
+
+| Table | Columns and invariants |
+|---|---|
+| tenants | id, name text, enabled boolean, created_at |
+| principals | id, tenant, issuer text, subject text, roles text[], enabled boolean, unique (tenant,issuer,subject) |
+| queues | id, tenant, name text, paused boolean, policy jsonb, unique (tenant,name) |
+| jobs | id, tenant, queue_id, handler text, handler_version int, payload jsonb, policy jsonb snapshot, state enum above, version bigint initially 1, attempt_count int initially 0, max_attempts int, due_at, active_token UUID?, lease_until?, root_id FK jobs, parent_id FK jobs?, result jsonb?, error_code text?, created_at, updated_at, finished_at? |
+| attempts | id (reservation token), tenant, job_id, number int, worker_id UUID, started_at, deadline, ended_at?, outcome enum running/succeeded/failed/expired, error_code text?, sanitized_detail text?, unique (job_id,number), unique job_id where running |
+| requests | tenant, operation text including target, key text, canonical_hash text, job_id, response jsonb, created_at, primary key (tenant,operation,key) |
+| effects | tenant, root_id, step text, state enum pending/done/unknown, provider_ref text?, updated_at, primary key (tenant,root_id,step) |
+| events | id, tenant, job_id, version bigint, kind text, data jsonb, occurred_at, dispatch_token UUID?, dispatch_until?, published_at?, next_try_at, failures int, unique (job_id,version) |
+| analyses | id, tenant, job_id, model text, prompt_version text, status enum pending/running/ready/rejected/failed, owner UUID?, lease_until?, tries int, next_try_at, recommendation jsonb?, created_at, updated_at, unique (job_id,prompt_version,model) |
+| audit | id, tenant, principal_id, action text, target_id UUID, request_id UUID, reason text, created_at |
+| metric_buckets | tenant, queue_id, minute, counts jsonb, latency_histogram jsonb, primary key (tenant,queue_id,minute) |
+
+Root jobs reference themselves. Enforce one child per non-null parent, 0 <= attempt_count <= max_attempts and positive limits. Both lease fields exist only and always while running. Require finished_at exactly for terminal states. Index jobs by (tenant,queue_id,state,created_at,id), due_at for waiting states, lease_until for running and updated_at for repair. Index unpublished events and pending analyses by next_try_at, attempts by started_at and audit by tenant/time. Retain request keys and effect tombstones throughout the supported replay horizon. Disable replay before purging protections. Set retention and payload erasure policy before launch.
+
+## Redis layout and atomicity
+
+Prefix each queue with qg:v1:{tenantUUID|queueUUID}: for a shared hash slot. Use server-generated IDs. No payloads or secrets in Redis.
+
+| Suffix | Type and meaning |
+|---|---|
+| ready | ZSET job ID scored by eligible epoch milliseconds, ties by ID |
+| delayed | ZSET job ID scored by due milliseconds, a wake-up hint |
+| versions | HASH job ID to fixed-width decimal durable version |
+| owners | HASH job ID to token, worker ID and claimed version |
+| leases | ZSET job ID scored by Redis expiry milliseconds |
+| workers | ZSET process UUID scored by heartbeat expiry |
+| events | Pub/Sub channel for sanitized invalidations |
+
+Use bounded Lua scripts with explicit keys, Redis TIME and validated arguments and key types before writes. Scripts isolate concurrent operations but runtime errors can leave partial changes. Reconcile on errors. No eviction, monitor memory and periodically prune expired worker entries. Keep version tombstones until stale delivery is drained, then compact during rebuild. Database checks still reject old messages.
+
+- Project reads a committed snapshot. Ignore older versions. For equal versions repair missing membership without overwriting a live reservation. Higher versions remove obsolete membership. Waiting goes to delayed, queued to ready, terminal to neither. Running removes ready and delayed and preserves only its matching owner. Never grant ownership from an event.
+- Promote uses a committed queued version after the database due check. Scan PostgreSQL independently even if delayed is empty.
+- Claim atomically selects one eligible ready member, verifies no owner, removes it, writes a fresh random token with worker and version, and adds expiry. Return ID, version and token. Use bounded polling with idle jitter and round-robin queues. Never repeat a timed-out claim with the same token for another job.
+- Renew checks token, worker and unexpired score before extending. Release compares token before deleting owner and lease. Expiry cleanup checks the score again atomically. Never blindly requeue on Redis expiry.
+
+## Admission and completion
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant A as API
+  participant P as PostgreSQL
+  participant S as Scheduler
+  participant R as Redis
+  participant W as Worker
+  C->>A: Submit with idempotency key
+  A->>P: Commit request, job and event
+  A-->>C: 202 and job ID
+  S->>P: Lease pending event and read job
+  S->>R: Project queued version
+  S->>P: Mark dispatched
+  W->>R: Claim with unique token
+  R-->>W: Job ID and version
+  W->>P: Guarded admission and attempt insert
+  alt Admission committed and reservation confirmed
+    W->>W: Run idempotent handler
+    W->>P: Guarded outcome and event
+    W->>R: Release matching token
+  else Lost race or ambiguous result
+    W->>P: Resolve token and state before any work
+  end
+```
+
+Redis owns live reservations and worker presence. PostgreSQL owns admission, attempt budget, durable lease deadline and final outcomes. Admission requires the exact queued version, due time, enabled queue and remaining budget. Increment attempt_count for the monotonic per-job fence and insert the attempt with its immutable hard deadline. Confirm Redis ownership again before starting. If either check is uncertain, do no work. Resolve by token or let expiry recover.
+
+Start with 30 s leases, renew every 10 s and publish independent worker presence every 10 s with 30 s expiry. Renew Redis first, then conditionally extend the database lease using current database wall time after locking, capped at the handler deadline (default 5 minutes). Heartbeats do not bump lifecycle version. Stop and signal abort on lost ownership or uncertain renewal, isolate CPU-bound work and terminate unresponsive handlers. Presence is diagnostic only. Finalization checks running state, token, attempt number and unexpired database lease under lock. A stale process cannot commit. External effects may outlive an abort.
+
+## Retry and duplicate effects
+
+Default five admitted attempts including the first. Snapshot policy at submission. Retry timeouts, expiry, throttling and temporary dependency failures when safe. For failed attempt n draw uniform jitter from zero through min(300 s, 2 s times 2^(n-1)). Honor a longer valid provider retry floor within the job policy or dead-letter for review. Persist due_at once. Invalid payloads at ingress fail validation. Permanent handler errors, unsafe ambiguous effects and exhausted budgets go dead with a reason.
+
+Scope request keys by tenant and operation. Insert in the job transaction under a unique constraint. On conflict reread the winner, return its stored response for identical normalized input or 409 on mismatch. Hash before adding dynamic defaults. A fresh key represents new intent.
+
+Use a stable tenant/root/step key across attempts and replays. Commit local business mutations and the unique effect record together. For remote effects persist intent first, send that same provider idempotency key and reconcile ambiguous outcomes before retrying. Require provider deduplication across the retry horizon or a reliable status check. Otherwise quarantine uncertain work for manual verification, including pending intents after a crash. Use monotonic fences where the downstream supports them. A lease alone cannot prevent duplicate sends.
+
+## Cross-store repair
+
+```mermaid
+sequenceDiagram
+  participant W as Worker
+  participant R as Redis
+  participant P as PostgreSQL
+  participant S as Scheduler
+  W->>R: Reserve job version 7
+  Note over W,P: Crash before PostgreSQL admission
+  S->>R: Remove expired token conditionally
+  S->>P: Read current durable state
+  alt Still queued at version 7
+    S->>R: Restore ready membership once
+  else Running
+    S->>P: Only expire if durable lease elapsed
+  else Terminal
+    S->>R: Project terminal version
+  end
+```
+
+Events double as a transactional outbox. Dispatchers take short expiring claims with SKIP LOCKED, commit, project current state, publish invalidation and mark dispatched by claim token. Retry failures with capped jitter and alert on oldest pending age. Duplicate and reordered notifications are expected. Independent periodic keyset scans repair queued and waiting rows, expire running rows and sweep orphan Redis entries against PostgreSQL. Bound batches and cycle through every queue. On full Redis loss rebuild from current rows including already published work. Let existing database leases expire safely.
+
+| Failure | Recovery |
+|---|---|
+| Commit before HTTP response or Redis enqueue | Client repeats key. Dispatcher eventually projects committed work. |
+| Redis write before dispatch marker | Dispatch lease expires. Repeat version-aware projection. |
+| Redis claim before database write | Diagram above. No attempt charged. A late claimant still needs admission and ownership confirmation. |
+| Admission committed before handler starts | Expiry consumes that attempt. Scanner locks and rechecks token and deadline, closes attempt and commits retry or dead plus event. |
+| Effect succeeded before result commit | Resolve stable effect key. Unknown unsafe outcomes require operator review. |
+| Completion committed before Redis release | Terminal projection cleans up. Stale claims fail admission. |
+| Redis renewal succeeds but database renewal fails | Stop handler. Durable expiry governs retry. A stale Redis token cannot authorize completion. |
+| Database unavailable | Reject new writes with 503, halt admission and stop on failed renewal. Resolve uncertain commits by key or token. |
+| Redis unavailable or full | Accept durable submissions within backlog limits, suspend claims, alert and repair after recovery. |
+| Scheduler outage or duplicate scanners | Delays grow until restart. Row locks and conditional updates serialize recovery. |
+
+## Recovery, security and observability
+
+Entering dead persists the failure and optionally inserts an analysis request atomically. Analysis workers lease rows using database time, reclaim expired analysis leases and guard results by owner. Limit provider calls by tenant budget, timeout and three tries. Send only allowlisted redacted error codes, timing and handler metadata with tenant consent. Treat text as hostile. Zod accepts only a bounded summary, evidence codes, confidence in [0,1] and an enum of review, retry_candidate or fix_input. Reject extra fields and unsafe output. Give the model no tools or database access. Render advice as inert text. Invalid output or unavailable AI leaves manual review available.
+
+An operator checks effect safety and supplies a reason. Recovery locks the dead row, verifies tenant, version, handler availability, policy and unresolved effects, then commits child, request, audit and event together. Reuse immutable input and root effect keys. Changed input requires a separately authorized submission. No automatic replay or infrastructure changes.
+
+Verify signed access tokens against trusted issuer, audience, expiry and algorithm allowlist. Resolve enabled tenant membership and roles server-side. Scope every query and room by tenant. Use TLS, restricted store credentials per process, secret rotation, strict origin allowlists, body limits, tenant quotas, bounded concurrency and centralized sanitized errors. No user-supplied code, shell commands or arbitrary handler URLs. Log structured request, job, attempt and event IDs without tokens, raw payloads or provider responses.
+
+Monitor committed counts by state, attempt durations, retry rate, dead arrivals, oldest eligible age, dispatch lag, worker presence and expired leases. Recompute closed minute buckets from durable events and attempts with idempotent upserts and late-data repair. Use Redis only for live gauges. Alert on growing lag, dead spikes, memory pressure and ready work with no workers. Each gateway subscribes to Redis and emits locally to authorized rooms. Clients refresh on gaps, reconnect and periodically to catch silent loss.
+
+## Manual Render deployment
+
+1. Provision [Postgres](https://render.com/docs/postgresql) and [Key Value](https://render.com/docs/key-value) in one region and workspace. Use internal addresses, restrict external access, configure noeviction, verify Lua support and test backup restoration. Budget database connections across replicas.
+2. From the same pinned revision create one public Node web service for Express and Socket.IO on the assigned port and separate private [background workers](https://render.com/docs/background-workers) for execution, scheduling and optional analysis. Use [WebSocket](https://render.com/docs/websocket) transport only across replicas. Disable automatic deployment. Configure scoped secrets in Render, with the model credential only on analysis.
+3. Once implemented, install locked dependencies, generate Prisma client, compile including Lua assets and run reviewed backward-compatible migrations once before rollout. Start scheduler, workers and API manually. Check readiness, submit a harmless job and verify durable outcome, event and queue drain. Enable analysis only after consent and redaction checks.
+4. Scale worker replicas against lag and downstream capacity. On termination stop claiming, drain within shutdown budget and let unfinished leases expire. Roll back to a compatible revision, retaining schema and handler versions until old jobs drain. After database restoration pause execution and reconcile external effects before rebuilding Redis.
+
+## Limits
+
+Two stores increase operating cost and heartbeat writes. No cross-store transaction, strict FIFO, global fairness, guaranteed socket delivery or exactly-once effects. One hot queue is limited by one Redis slot. Clock skew and long pauses can delay or duplicate work. Synchronize clocks and test defaults under load. Backups can lose recent commits. Resolve recovery objectives, provider retention, capacity and alert thresholds before production. Frontend integration is deferred.
