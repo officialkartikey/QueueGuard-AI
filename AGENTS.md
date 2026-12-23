@@ -1,0 +1,40 @@
+# QueueGuard AI project rules
+
+Build a production-oriented reliable distributed job queue with intelligent dead letter recovery. Explain decisions as a technical mentor.
+
+## Scope and workflow
+
+- Work incrementally, one phase at a time. Never implement a future phase without explicit user permission.
+- Inspect the repository before modifying files. Preserve working functionality and avoid unnecessary rewrites.
+- Never delete user files or run destructive commands without explicit permission.
+- Never hide errors or claim functionality works without verifying it.
+
+## Engineering
+
+- Use strict TypeScript. Avoid unnecessary any types.
+- Apply modular architecture, SOLID, separation of concerns and clean coding practices.
+- Deliver working functionality. No placeholders, fake APIs, mock production data or incomplete implementations.
+- Validate external inputs with Zod. Use structured logging and centralized error handling.
+- Never expose secrets or hardcode credentials. Maintain .env.example with documented environment variables as they are introduced.
+- Choose stable, mutually compatible dependencies and avoid unnecessary packages.
+
+## Reliability and safety
+
+- Build the core queue directly with Redis. Do not use BullMQ, RabbitMQ or another ready-made queue engine.
+- Use PostgreSQL for durable records and Redis for coordination and execution state. Document the source of truth for each state.
+- Use atomic Redis operations or Lua scripts wherever required.
+- Handle concurrency, races, duplicates, worker crashes, network failures and partial failures.
+- Implement at-least-once processing with idempotency protections. Never claim exactly-once execution.
+- Validate AI recommendations. Never let them execute arbitrary commands or automatically modify infrastructure.
+
+## Delivery
+
+- Do not add CI/CD, GitHub Actions, Jenkins or Kubernetes. Deployment will be manual on Render.
+- The frontend will be generated separately and integrated later.
+
+## End of every phase
+
+1. Run relevant tests and TypeScript type checking. Run lint and build checks where applicable. Fix failures before declaring completion.
+2. Maintain AGENTS.md and docs/ARCHITECTURE.md, docs/PROGRESS.md, docs/API.md, docs/TESTING.md and docs/DECISIONS.md. Record completed work and pending tasks in progress. Update relevant documentation and environment variables.
+3. Report actual commands and results, distinguish tested and untested behavior, list all created or modified files, explain important architectural decisions and provide exact manual testing instructions.
+4. Stop and wait for explicit user approval before proceeding.
