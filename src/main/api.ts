@@ -1,3 +1,4 @@
+import { engine } from "../services/queue.ts";
 import { pino } from "pino";
 import { createApp } from "../adapters/http/app.ts";
 import { readConfig } from "../config/env.ts";
@@ -7,10 +8,22 @@ const config = readConfig(process.env);
 const logger = pino({ level: config.LOG_LEVEL });
 const stores = openStores(readStores(process.env), logger);
 let draining = false;
+const service = engine(stores.db, stores.redis, logger);
+let running: Promise<void> | undefined;
+const scheduler = setInterval(() => {
+  if (!running)
+    running = service
+      .tick()
+      .catch(() => logger.error("Queue maintenance failed"))
+      .finally(() => {
+        running = undefined;
+      });
+}, 500);
 const app = createApp(
   config,
   logger,
   async () => !draining && (await stores.ready()) && !draining,
+  service,
 );
 const server = app.listen(config.PORT);
 server.once("listening", () => logger.info({ port: config.PORT }, "Listening"));
@@ -22,6 +35,7 @@ server.on("error", (error) => {
 function shutdown(signal: string) {
   if (draining) return;
   draining = true;
+  clearInterval(scheduler);
   logger.info({ signal }, "Draining");
   const timer = setTimeout(() => {
     logger.warn("Shutdown deadline reached");
@@ -35,8 +49,8 @@ function shutdown(signal: string) {
       logger.error({ err: error }, "Shutdown failed");
       process.exitCode = 1;
     }
-    stores
-      .close()
+    Promise.resolve(running)
+      .then(() => stores.close())
       .then(() => logger.info("Closed"))
       .catch(() => {
         logger.error("Store shutdown failed");

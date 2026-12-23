@@ -1,8 +1,32 @@
-# Phase 0 API contracts
+# QueueGuard API
+
+## Phase 3 queue API
+
+Use /v1 with Authorization bearer credentials. The server stores SHA-256 digests of random 32-byte base64url tokens, resolves tenant and role grants from enabled users and rejects expired or revoked keys. Use TLS in deployment. Each worker key identifies a worker. Keep tokens and payloads out of logs. There is no public key provisioning endpoint. The local helper is development-only.
+
+All successful responses use {success:true,data,requestId}. Errors follow the HTTP format below. Invalid input returns 400, missing or invalid credentials 401, insufficient role 403, unknown resources 404, conflicts 409 and unavailable claims 503. JSON bodies have a 64 KiB limit.
+
+| Method and route under /v1 | Grant | Input and response |
+|---|---|---|
+| POST /queues | operator | {name} returns 201 queue. Duplicate names conflict within a tenant. |
+| GET /queues | reader | Page of queues |
+| GET /queues/:id | reader | Queue details including paused |
+| POST /queues/:id/pause or /resume | operator | Set pause flag. Submission continues. |
+| GET /queues/:id/stats | reader | Exact database counts including zero for each job state |
+| POST /jobs | producer | Idempotency-Key header required. Returns 202, Location and original job summary. |
+| GET /jobs | reader | Page of summaries. Optional queue name and state filters. |
+| GET /jobs/:id | reader | Current summary without payload or claim token |
+| POST /jobs/:id/cancel | operator | {version,reason} with current decimal string version and 1 to 500 character reason |
+| POST /queues/:id/claim | worker | Returns 200 with null when empty, paused or a race is lost. Otherwise returns running summary plus payload, token and deadline. |
+| POST /jobs/:id/ack | worker | {token} for the same worker. Returns succeeded summary. Wrong or expired ownership conflicts. |
+
+Only submission uses Idempotency-Key, 1 to 128 printable non-space ASCII characters. Retry the same input and key after an uncertain response. Never blindly retry a claim as an acknowledgement. Summary includes id, queueId, type, state, version, attemptCount, maxAttempts, priority, dueAt, createdAt, finishedAt, deadline, errorCode and timeoutMs. Both list endpoints accept limit (1 to 100, default 25) and cursor (last UUID). Pages contain items and nextCursor in ascending UUID order. Keep filters fixed between pages. Concurrent inserts may require a fresh scan.
+
+Submission requires queue, type and JSON object payload. Names and types begin with an alphanumeric, underscore or hyphen and may also contain dots after the first character, maximum 128. Optional fields are priority (-1000 to 1000, higher first, default 0), runAt (UTC ISO datetime), timeoutMs (1000 to 3600000, default 300000) and maxAttempts (1 to 20, default 5). The API treats type as data. The consumer must validate its own handler payload before execution.
 
 ## Phase 2 readiness
 
-GET /readyz requires both PostgreSQL table access and Redis PONG. It returns 503 NOT_READY on dependency failure, probe timeout or drain while reachable. GET /health and /livez remain process-only probes. Responses never contain connection strings or raw database errors. No persistence routes are public.
+GET /readyz requires both PostgreSQL table access and Redis PONG. It returns 503 NOT_READY on dependency failure, probe timeout or drain while reachable. GET /health and /livez remain process-only probes. Responses never contain connection strings or raw database errors. Queue routes require authentication.
 
 ## HTTP response format
 
@@ -10,7 +34,7 @@ Public GET /health and /livez return 200 with {"success":true,"data":{"status":"
 
 Errors use {"success":false,"error":{"code":"NOT_FOUND","message":"Route not found","requestId":"example"}}. Unknown routes return 404, malformed JSON 400, oversized JSON 413, unsupported encoding 415 and unexpected errors 500. X-Request-ID accepts 1-64 ASCII letters, digits, underscores or hyphens, otherwise the server generates a UUID. Treat IDs as untrusted correlation hints. Cross-origin reads require an exact configured origin.
 
-## Future contracts
+## Historical Phase 0 proposal (Phase 3 takes precedence)
 
 Proposed only. JSON over HTTPS under /v1 except probes. Bearer authentication and tenant membership required. Roles below are explicit grants. UUID identifiers, UTC ISO timestamps, decimal string versions, strict Zod objects, 64 KiB request limit. Dates and limits must fit queue policy.
 

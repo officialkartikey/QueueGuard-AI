@@ -1,3 +1,5 @@
+import { ZodError } from "zod";
+import { Prisma } from "@prisma/client";
 import type { ErrorRequestHandler } from "express";
 import type { Logger } from "pino";
 export class AppError extends Error {
@@ -20,6 +22,18 @@ export class NotReadyError extends AppError {
   }
 }
 function normalize(err: unknown) {
+  if (err instanceof ZodError)
+    return new AppError(400, "INVALID_INPUT", "Invalid request");
+  if (err instanceof Prisma.PrismaClientInitializationError)
+    return new NotReadyError();
+  if (err instanceof Prisma.PrismaClientKnownRequestError) {
+    if (err.code === "P2002")
+      return new AppError(409, "CONFLICT", "Already exists");
+    if (
+      ["P1001", "P1002", "P1017", "P2024", "P2028", "P2034"].includes(err.code)
+    )
+      return new NotReadyError();
+  }
   if (err instanceof AppError) return err;
   if (err instanceof Error && "type" in err) {
     switch (err.type) {

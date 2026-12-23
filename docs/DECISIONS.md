@@ -28,3 +28,11 @@ Accepted for design. Runtime validation is pending. See [architecture](ARCHITECT
 - Use tenant-scoped foreign keys and restrictive deletes. Keep API key digests only. SQL check constraints supplement Prisma types for lease pairs, valid budgets and lifecycle timestamps.
 - Require both stores for readiness in this phase. This is stricter than the future degraded submission mode described in the design. Revisit routing before enabling durable intake during Redis outages.
 - Seed only the local development database with repeatable upserts. Integration tests use isolated transaction fixtures and no queue execution.
+
+## Phase 3
+
+- Use Redis Lua and per-queue sorted sets for atomic priority reservation. Only database-confirmed admissions receive work. Use PostgreSQL time for eligibility and the durable timeout.
+- Run bounded maintenance inside each API replica for now. Row locks, claim tokens and versioned projection permit competing replicas. Dedicated processes remain a deployment option.
+- Reuse Phase 2 API key digests and user roles for tenant isolation. Provision a separate local test identity with all four roles and 24-hour credentials. No new environment variables.
+- Return UUID keyset pages and explicit nullable claim results. Keep pause and resume idempotent by setting the target flag. Acknowledgement is idempotent by worker and token. Submission alone needs a client key.
+- Use the configured attempt timeout as a fixed lease. Consumers must finish before the deadline. A one-second timeout retry delay is provisional until the retry policy phase.

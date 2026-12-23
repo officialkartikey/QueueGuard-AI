@@ -1,3 +1,5 @@
+import type { Engine } from "../../services/queue.ts";
+import { routes } from "./routes.ts";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -10,6 +12,7 @@ export function createApp(
   config: Config,
   logger: Logger,
   isReady: () => boolean | Promise<boolean>,
+  service?: Engine,
 ) {
   const app = express();
   app.disable("x-powered-by");
@@ -50,6 +53,7 @@ export function createApp(
       requestId: res.getHeader("X-Request-ID"),
     });
   });
+  if (service) app.use("/v1", routes(service));
   app.use((_req, _res, next) => next(new NotFoundError()));
   app.use(handleErrors(logger));
   return app;

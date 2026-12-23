@@ -12,4 +12,8 @@ Implemented the HTTP runtime, validated configuration, request logging, security
 
 Implemented Prisma models, initial migration, repositories, transaction retries, development seed, ioredis reconnects, dependency-aware readiness and connection shutdown. Applied the migration locally and verified repeat deploy, repeat seed, 17 unit/HTTP tests and four integration tests. Type checking, lint, formatting and build passed.
 
-Await approval for the next phase. Queue processing, outbox delivery, authentication, scheduling, recovery, AI and deployment remain pending.
+## Phase 3 - Redis queue
+
+Implemented authenticated queue and job REST routes, priority reservation in Lua, delayed promotion, pause and resume, fenced acknowledgement, timeout expiry, cancellation, idempotency, bounded pagination, queue statistics and outbox repair. No new migration or environment settings required. Type checks, lint, format, build, 20 default tests and 12 local integration tests passed.
+
+Await explicit approval. External worker execution, heartbeat renewal, general failure retries, dead letter recovery APIs, analysis, sockets and deployment remain pending.

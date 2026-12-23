@@ -1,5 +1,17 @@
 # Testing
 
+## Phase 3 queue verification
+
+Use the setup commands in Phase 2 below including db:seed. Start the API with npm.cmd run build followed by npm.cmd start. In a second PowerShell terminal run the following. Keep the generated credential private. The local helper creates a 24-hour key and a local test user with all four roles. Each run creates a separate development queue.
+
+```powershell
+undefined
+```
+
+Expect scheduled, running and succeeded with one successful job. Replay the same submission and key to receive the original snapshot. GET the job to see its current state. Test pause with POST /v1/queues/:id/pause and resume with POST /v1/queues/:id/resume.
+
+Run npm.cmd test for unit and HTTP checks, then npm.cmd run test:integration for live stores. The queue suite migrates a unique test schema and uses tenant-specific Redis keys. It retains that isolated data. It covers 12 simultaneous submissions, 24 claimers, mismatched retries, priorities, promotion, expiration, cancellation, pause, HTTP authorization, outbox replay, lost membership and expired reservations. The separate store suite uses rolled-back writes.
+
 ## Phase 2 local verification
 
 Use Node 22.19, PowerShell and Docker Desktop with Linux containers. Run from the repository root. The following initializes .env only when missing. For a pre-existing Phase 1 setup, add the two URLs from .env.example and replace PASSWORD with the URL-encoded existing PostgreSQL password. Keep the original password for an initialized volume.
@@ -24,7 +36,7 @@ npm.cmd run build
 npm.cmd start
 ```
 
-Seed upserts one local development tenant, user and queue. No API key or job is created. Repeat db:migrate to check that no migrations remain. Integration tests require local stores, exercise the actual clients and roll back fixture writes. The default test command skips those cases. For development use npm.cmd run dev instead of build/start.
+Seed upserts one local development tenant, user and queue. No API key or job is created. Repeat db:migrate to check that no migrations remain. The store suite rolls back fixture writes. The queue suite uses a dedicated schema. The default test command skips those cases. For development use npm.cmd run dev instead of build/start.
 
 In another terminal run
 

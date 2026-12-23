@@ -1,6 +1,35 @@
 # QueueGuard AI architecture
 
-## Phase 2 persistence
+## Phase 3 implemented queue
+
+This section supersedes earlier design sections for the current runtime. The design below still includes future handlers, retry policies, heartbeats, analysis, telemetry and deployment. HTTP replicas run a non-overlapping maintenance tick every 500 ms. No user code runs inside the API. External consumers poll, perform idempotent work and acknowledge using the same worker credential and the returned attempt token.
+
+### Redis keys and complexity
+
+Each key has prefix `qg:v1:{tenantUUID|queueUUID}:`. The braces keep each queue in one Redis hash slot. The client currently connects to a standalone Redis endpoint. Scripts are embedded in src/adapters/redis/queue.ts. N denotes queue membership and B the maximum batch of 50.
+
+| Suffix | Representation | Use |
+|---|---|---|
+| ready | Sorted set with score equal to negative integer priority | Lowest score wins. Member is a 16-digit due millisecond timestamp, colon and job UUID. Equal scores sort by earlier eligible time then ID. |
+| delayed | Sorted set of job UUID scored by due milliseconds | Reconstructible waiting index. PostgreSQL is the promotion clock. |
+| members | Hash from job UUID to ready member | Direct removal of the previous entry on state changes |
+| versions | Hash from job UUID to zero-padded 20-character decimal version | Lexical comparison avoids Lua numeric precision loss. Terminal tombstones reject late events. |
+| owners | Hash from job UUID to random attempt token | Provisional ownership only |
+| leases | Sorted set of job UUID scored by Redis expiry milliseconds | A 30-second provisional reservation uses Redis TIME. |
+
+Hash operations are expected O(1). Projection, reservation and release each perform a constant number of hash and sorted set operations, O(log N) per job. Ownership lookup is O(1). Redis memory includes O(N) active entries plus one retained version per historical job. Production needs a tombstone retention policy. Indexed promotion and outbox batches incur database lookups and locks plus O(B log N) Redis work. Repair cycles through active UUIDs in batches, so recovery latency increases with backlog. Exact statistics scan the queue's matching rows. List responses are capped at 100, although filters may scan more rows.
+
+### Commit, delivery and fencing
+
+1. A PostgreSQL advisory transaction lock serializes the tenant and enqueue key. Hash the normalized submitted data with sorted object keys before assigning a default time. The unique request key, response snapshot, job, first event and outbox row commit together. Identical retries return the original snapshot. Changed content conflicts.
+2. Eager Redis projection runs after commit. Each transition appends one event and one outbox row. Dispatchers lease unpublished rows with SKIP LOCKED and a token for 30 seconds, reread the job and mark only their own dispatch. Redis errors defer retry five seconds. A crash after Redis and before marking leaves a repeatable projection. Equal-version repair preserves live reservations. A separate active-row scan restores lost membership even for published work.
+3. Promotion checks PostgreSQL time under a job lock. Redis ordering covers currently projected eligible work. Delayed work can be late by one or more maintenance ticks. Priority is non-preemptive. Constant higher-priority arrivals can starve lower priorities.
+4. Lua removes one ready member and installs its token atomically. Admission takes a shared queue row lock, checks pause, then locks the job and validates tenant, queue, version, state, due time and budget. Cancellation locks the same job and checks the submitted version. A pause blocks later admissions and permits previously admitted work to finish. Redis ownership is checked before returning payload. An abandoned reservation expires and repair restores queued work without consuming an attempt. After admission the database token and hard deadline govern completion even if Redis restarts.
+5. Ack requires the same worker key, matching token and live deadline under lock. Repeated successful acknowledgements are safe. A lost response after admission can consume an attempt. At timeout the scanner closes the attempt and moves to retry_wait for one second, or dead with a dead letter record at the attempt limit. Late acknowledgements conflict. No renewal or general failure retry engine exists yet. A timeout cannot stop an external side effect. Consumers must deduplicate effects by job ID and step. Delivery is at least once within the configured budget.
+
+Legal edges are scheduled or retry_wait to queued, queued to running, running to succeeded, retry_wait or dead, and scheduled, retry_wait or queued to cancelled. Terminal rows cannot transition. PostgreSQL owns status and statistics even while Redis is unavailable. When directly reachable the API can accept durable submissions while readiness is 503. Claims require Redis.
+
+## Phase 2 persistence (historical)
 
 The executable schema is [schema.prisma](../prisma/schema.prisma). The [initial migration](../prisma/migrations/202612240001_init/migration.sql) adds SQL checks and a partial unique index for one running attempt per job. Preserve those when evolving the schema. The later logical design describes the target system.
 
