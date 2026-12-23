@@ -20,3 +20,11 @@ Accepted for design. Runtime validation is pending. See [architecture](ARCHITECT
 - Keep the app factory free of listener and process side effects for Supertest. Report readiness only for dependencies actually used. Keep /livez as an alias for /health.
 - Allow exact browser origins only, defaulting to none. CORS is a browser policy and supplies no authorization.
 - Bind development stores to loopback with persistent named volumes. Require a local PostgreSQL password outside version control.
+
+## Phase 2
+
+- Prisma 6.19.3 uses a matching generated client and CLI. Pin patched deepmerge-ts and effect versions under @prisma/config to address audit findings. Recheck overrides on upgrades.
+- Keep durable history separate from mutable delivery fields. The repository writes event and outbox together. Request keys and effect keys have different scopes and lifetimes.
+- Use tenant-scoped foreign keys and restrictive deletes. Keep API key digests only. SQL check constraints supplement Prisma types for lease pairs, valid budgets and lifecycle timestamps.
+- Require both stores for readiness in this phase. This is stricter than the future degraded submission mode described in the design. Revisit routing before enabling durable intake during Redis outages.
+- Seed only the local development database with repeatable upserts. Integration tests use isolated transaction fixtures and no queue execution.

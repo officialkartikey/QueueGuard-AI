@@ -1,6 +1,16 @@
 # QueueGuard AI architecture
 
-## Phase 1 runtime
+## Phase 2 persistence
+
+The executable schema is [schema.prisma](../prisma/schema.prisma). The [initial migration](../prisma/migrations/202612240001_init/migration.sql) adds SQL checks and a partial unique index for one running attempt per job. Preserve those when evolving the schema. The later logical design describes the target system.
+
+PostgreSQL owns tenants, users, API key digests, queue policy, job state, attempts, worker identities, history, dead letters, analysis requests, audits, idempotency and effects. Tenant-scoped foreign keys reject references across accounts. JobAttempt.id is the reservation token. createdAt records the attempt start or event occurrence. Job.rootId points to the root job, including itself for a first submission. Higher integer priority sorts first among eligible work. Due times, lease deadlines and versioned history support later scheduling and recovery. Worker.lastSeenAt is a durable observation, never proof of ownership.
+
+JobEvent is immutable by repository convention. A nested Prisma insert creates its one-to-one OutboxEvent in the same transaction. Future state changes must call appendEvent on the same transaction client as the job write. Serializable transactions retry only explicit P2034 conflicts up to twice. Keep network calls outside the callback. Resolve uncertain commit outcomes through durable keys. A committed unpublished event survives Redis loss. Future dispatch may repeat after a Redis write followed by a crash before publication marking. Check durable versions and reconcile from PostgreSQL as detailed below. There is no distributed commit.
+
+Redis will own ephemeral coordination. Phase 2 only connects and probes it. No publication, reservation, scheduler, execution or recovery loop runs. ioredis retries connections with capped jitter, disables offline queuing and avoids automatic resends of ambiguous operations. Readiness requires both Redis PONG and a successful query against the migrated Tenant table. Concurrent probes share one in-flight operation with a two-second caller deadline. Liveness stays independent. Shutdown drains HTTP then disconnects both clients. The configured shutdown deadline bounds total drain time.
+
+## Phase 1 runtime (historical)
 
 src/main/api.ts validates environment settings, creates a Pino logger, starts the HTTP listener and handles SIGINT/SIGTERM. src/adapters/http/app.ts builds an independently testable Express app. Request correlation precedes Helmet, CORS and JSON parsing so parser failures also carry IDs. The error adapter exposes controlled messages. Access logs omit bodies, URLs and headers. Shutdown marks readiness false, stops accepting connections and drains until the configured deadline, then closes remaining HTTP connections.
 

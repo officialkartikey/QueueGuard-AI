@@ -9,7 +9,7 @@ import { handleErrors, NotFoundError, NotReadyError } from "./errors.ts";
 export function createApp(
   config: Config,
   logger: Logger,
-  isReady: () => boolean,
+  isReady: () => boolean | Promise<boolean>,
 ) {
   const app = express();
   app.disable("x-powered-by");
@@ -41,9 +41,9 @@ export function createApp(
     cors({ origin: config.CORS_ORIGINS, exposedHeaders: ["X-Request-ID"] }),
   );
   app.use(express.json({ limit: "64kb" }));
-  app.get(["/health", "/livez", "/readyz"], (req, res) => {
+  app.get(["/health", "/livez", "/readyz"], async (req, res) => {
     const ready = req.path.toLowerCase().replace(/\/$/, "") === "/readyz";
-    if (ready && !isReady()) throw new NotReadyError();
+    if (ready && !(await isReady())) throw new NotReadyError();
     res.json({
       success: true,
       data: { status: ready ? "ready" : "ok" },

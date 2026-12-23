@@ -27,3 +27,14 @@ it.each([
 ])("rejects %o", (env) => {
   expect(() => readConfig(env)).toThrow("Invalid configuration");
 });
+
+import { readStores } from "../src/config/stores.ts";
+it("requires both store URLs and hides invalid values", () => {
+  expect(() => readStores({})).toThrow("DATABASE_URL");
+  expect(() =>
+    readStores({
+      DATABASE_URL: "http://private",
+      REDIS_URL: "file:///private",
+    }),
+  ).toThrow(/^Invalid store configuration for DATABASE_URL, REDIS_URL$/);
+});

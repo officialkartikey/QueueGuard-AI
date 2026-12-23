@@ -1,8 +1,12 @@
 # Phase 0 API contracts
 
-## Implemented in Phase 1
+## Phase 2 readiness
 
-Public GET /health and /livez return 200 with {"success":true,"data":{"status":"ok"},"requestId":"example"}. GET /readyz returns the same envelope with status ready while accepting work. During drain the readiness handler returns 503 NOT_READY if reached before disconnection. There is no database check in this phase.
+GET /readyz requires both PostgreSQL table access and Redis PONG. It returns 503 NOT_READY on dependency failure, probe timeout or drain while reachable. GET /health and /livez remain process-only probes. Responses never contain connection strings or raw database errors. No persistence routes are public.
+
+## HTTP response format
+
+Public GET /health and /livez return 200 with {"success":true,"data":{"status":"ok"},"requestId":"example"}. GET /readyz returns the same envelope with status ready while accepting work. During drain the readiness handler returns 503 NOT_READY if reached before disconnection.
 
 Errors use {"success":false,"error":{"code":"NOT_FOUND","message":"Route not found","requestId":"example"}}. Unknown routes return 404, malformed JSON 400, oversized JSON 413, unsupported encoding 415 and unexpected errors 500. X-Request-ID accepts 1-64 ASCII letters, digits, underscores or hyphens, otherwise the server generates a UUID. Treat IDs as untrusted correlation hints. Cross-origin reads require an exact configured origin.
 

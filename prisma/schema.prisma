@@ -1,0 +1,318 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum JobState {
+  scheduled
+  queued
+  running
+  retry_wait
+  dead
+  succeeded
+  cancelled
+}
+
+enum AttemptOutcome {
+  running
+  succeeded
+  failed
+  expired
+}
+
+enum AnalysisStatus {
+  pending
+  running
+  ready
+  rejected
+  failed
+}
+
+enum EffectState {
+  pending
+  done
+  unknown
+}
+
+model Tenant {
+  id        String   @id @default(uuid()) @db.Uuid
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  name                       String                   @unique
+  enabled                    Boolean                  @default(true)
+  userRows                   User[]
+  apiKeyRows                 ApiKey[]
+  queueRows                  Queue[]
+  workerRows                 Worker[]
+  jobRows                    Job[]
+  jobAttemptRows             JobAttempt[]
+  jobEventRows               JobEvent[]
+  outboxEventRows            OutboxEvent[]
+  deadLetterRecordRows       DeadLetterRecord[]
+  recoveryRecommendationRows RecoveryRecommendation[]
+  auditLogRows               AuditLog[]
+  idempotencyRecordRows      IdempotencyRecord[]
+  effectRows                 Effect[]
+}
+
+model User {
+  id        String     @id @default(uuid()) @db.Uuid
+  createdAt DateTime   @default(now()) @db.Timestamptz
+  tenantId  String     @db.Uuid
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  issuer    String
+  subject   String
+  roles     String[]
+  enabled   Boolean    @default(true)
+  apiKeys   ApiKey[]   @relation("ApiKeyuser")
+  auditLogs AuditLog[] @relation("AuditLoguser")
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, issuer, subject])
+}
+
+model ApiKey {
+  id        String    @id @default(uuid()) @db.Uuid
+  createdAt DateTime  @default(now()) @db.Timestamptz
+  tenantId  String    @db.Uuid
+  tenant    Tenant    @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  digest    String    @unique
+  label     String
+  expiresAt DateTime? @db.Timestamptz
+  revokedAt DateTime? @db.Timestamptz
+  userId    String    @db.Uuid
+  user      User      @relation("ApiKeyuser", fields: [tenantId, userId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([tenantId, id])
+  @@index([tenantId, userId])
+}
+
+model Queue {
+  id        String   @id @default(uuid()) @db.Uuid
+  createdAt DateTime @default(now()) @db.Timestamptz
+  tenantId  String   @db.Uuid
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  name      String
+  paused    Boolean  @default(false)
+  policy    Json     @default("{}")
+  jobs      Job[]    @relation("Jobqueue")
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, name])
+}
+
+model Worker {
+  id         String       @id @default(uuid()) @db.Uuid
+  createdAt  DateTime     @default(now()) @db.Timestamptz
+  tenantId   String       @db.Uuid
+  tenant     Tenant       @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  name       String
+  lastSeenAt DateTime     @default(now()) @db.Timestamptz
+  stoppedAt  DateTime?    @db.Timestamptz
+  attempts   JobAttempt[] @relation("JobAttemptworker")
+
+  @@unique([tenantId, id])
+  @@index([tenantId, lastSeenAt])
+}
+
+model Job {
+  id             String              @id @default(uuid()) @db.Uuid
+  createdAt      DateTime            @default(now()) @db.Timestamptz
+  tenantId       String              @db.Uuid
+  tenant         Tenant              @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  handler        String
+  handlerVersion Int                 @default(1)
+  payload        Json
+  policy         Json
+  state          JobState
+  priority       Int                 @default(0)
+  version        BigInt              @default(1)
+  attemptCount   Int                 @default(0)
+  maxAttempts    Int                 @default(5)
+  dueAt          DateTime            @default(now()) @db.Timestamptz
+  activeToken    String?             @unique @db.Uuid
+  leaseUntil     DateTime?           @db.Timestamptz
+  result         Json?
+  errorCode      String?
+  updatedAt      DateTime            @updatedAt @db.Timestamptz
+  finishedAt     DateTime?           @db.Timestamptz
+  queueId        String              @db.Uuid
+  queue          Queue               @relation("Jobqueue", fields: [tenantId, queueId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  rootId         String              @db.Uuid
+  root           Job                 @relation("Jobroot", fields: [tenantId, rootId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  lineage        Job[]               @relation("Jobroot")
+  parentId       String?             @db.Uuid
+  parent         Job?                @relation("Jobparent", fields: [tenantId, parentId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  replay         Job?                @relation("Jobparent")
+  attempts       JobAttempt[]        @relation("JobAttemptjob")
+  events         JobEvent[]          @relation("JobEventjob")
+  deadLetter     DeadLetterRecord?   @relation("DeadLetterRecordjob")
+  requests       IdempotencyRecord[] @relation("IdempotencyRecordjob")
+  effects        Effect[]            @relation("Effectroot")
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, parentId])
+  @@index([tenantId, queueId, state, priority(sort: Desc), dueAt, id])
+  @@index([tenantId, queueId, state, createdAt, id])
+  @@index([state, dueAt, id])
+  @@index([state, leaseUntil])
+  @@index([updatedAt, id])
+  @@index([tenantId, queueId])
+  @@index([tenantId, rootId])
+  @@index([tenantId, parentId])
+}
+
+model JobAttempt {
+  id              String         @id @default(uuid()) @db.Uuid
+  createdAt       DateTime       @default(now()) @db.Timestamptz
+  tenantId        String         @db.Uuid
+  tenant          Tenant         @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  number          Int
+  deadline        DateTime       @db.Timestamptz
+  endedAt         DateTime?      @db.Timestamptz
+  outcome         AttemptOutcome
+  errorCode       String?
+  sanitizedDetail String?
+  jobId           String         @db.Uuid
+  job             Job            @relation("JobAttemptjob", fields: [tenantId, jobId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  workerId        String         @db.Uuid
+  worker          Worker         @relation("JobAttemptworker", fields: [tenantId, workerId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, jobId, number])
+  @@index([createdAt])
+  @@index([tenantId, jobId])
+  @@index([tenantId, workerId])
+}
+
+model JobEvent {
+  id        String       @id @default(uuid()) @db.Uuid
+  createdAt DateTime     @default(now()) @db.Timestamptz
+  tenantId  String       @db.Uuid
+  tenant    Tenant       @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  version   BigInt
+  kind      String
+  data      Json
+  jobId     String       @db.Uuid
+  job       Job          @relation("JobEventjob", fields: [tenantId, jobId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  outbox    OutboxEvent? @relation("OutboxEventevent")
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, jobId, version])
+  @@index([tenantId, createdAt])
+  @@index([tenantId, jobId])
+}
+
+model OutboxEvent {
+  id            String    @id @default(uuid()) @db.Uuid
+  createdAt     DateTime  @default(now()) @db.Timestamptz
+  tenantId      String    @db.Uuid
+  tenant        Tenant    @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  dispatchToken String?   @db.Uuid
+  dispatchUntil DateTime? @db.Timestamptz
+  publishedAt   DateTime? @db.Timestamptz
+  nextTryAt     DateTime  @default(now()) @db.Timestamptz
+  failures      Int       @default(0)
+  eventId       String    @db.Uuid
+  event         JobEvent  @relation("OutboxEventevent", fields: [tenantId, eventId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, eventId])
+  @@index([publishedAt, nextTryAt, id])
+  @@index([tenantId, eventId])
+}
+
+model DeadLetterRecord {
+  id              String                   @id @default(uuid()) @db.Uuid
+  createdAt       DateTime                 @default(now()) @db.Timestamptz
+  tenantId        String                   @db.Uuid
+  tenant          Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  reason          String
+  detail          Json
+  jobId           String                   @db.Uuid
+  job             Job                      @relation("DeadLetterRecordjob", fields: [tenantId, jobId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  recommendations RecoveryRecommendation[] @relation("RecoveryRecommendationdeadLetter")
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, jobId])
+  @@index([tenantId, createdAt, id])
+  @@index([tenantId, jobId])
+}
+
+model RecoveryRecommendation {
+  id             String           @id @default(uuid()) @db.Uuid
+  createdAt      DateTime         @default(now()) @db.Timestamptz
+  tenantId       String           @db.Uuid
+  tenant         Tenant           @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  model          String
+  promptVersion  String
+  status         AnalysisStatus   @default(pending)
+  owner          String?          @db.Uuid
+  leaseUntil     DateTime?        @db.Timestamptz
+  tries          Int              @default(0)
+  nextTryAt      DateTime         @default(now()) @db.Timestamptz
+  recommendation Json?
+  updatedAt      DateTime         @updatedAt @db.Timestamptz
+  deadLetterId   String           @db.Uuid
+  deadLetter     DeadLetterRecord @relation("RecoveryRecommendationdeadLetter", fields: [tenantId, deadLetterId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, deadLetterId, model, promptVersion])
+  @@index([status, nextTryAt])
+  @@index([tenantId, deadLetterId])
+}
+
+model AuditLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  createdAt DateTime @default(now()) @db.Timestamptz
+  tenantId  String   @db.Uuid
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  action    String
+  targetId  String   @db.Uuid
+  requestId String   @db.VarChar(64)
+  reason    String
+  userId    String   @db.Uuid
+  user      User     @relation("AuditLoguser", fields: [tenantId, userId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([tenantId, id])
+  @@index([tenantId, createdAt, id])
+  @@index([tenantId, userId])
+}
+
+model IdempotencyRecord {
+  id            String   @id @default(uuid()) @db.Uuid
+  createdAt     DateTime @default(now()) @db.Timestamptz
+  tenantId      String   @db.Uuid
+  tenant        Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  operation     String
+  key           String   @db.VarChar(128)
+  canonicalHash String
+  response      Json
+  jobId         String   @db.Uuid
+  job           Job      @relation("IdempotencyRecordjob", fields: [tenantId, jobId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, operation, key])
+  @@index([tenantId, jobId])
+}
+
+model Effect {
+  id          String      @id @default(uuid()) @db.Uuid
+  createdAt   DateTime    @default(now()) @db.Timestamptz
+  tenantId    String      @db.Uuid
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  step        String
+  state       EffectState
+  providerRef String?
+  updatedAt   DateTime    @updatedAt @db.Timestamptz
+  rootId      String      @db.Uuid
+  root        Job         @relation("Effectroot", fields: [tenantId, rootId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, rootId, step])
+  @@index([tenantId, rootId])
+}

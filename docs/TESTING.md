@@ -1,20 +1,32 @@
 # Testing
 
-## Phase 1 local verification
+## Phase 2 local verification
 
-Use Node 22.19 or compatible newer Node 22 LTS, PowerShell and Docker Desktop with Linux containers. From the repository root install the locked dependencies using npm 11.
+Use Node 22.19, PowerShell and Docker Desktop with Linux containers. Run from the repository root. The following initializes .env only when missing. For a pre-existing Phase 1 setup, add the two URLs from .env.example and replace PASSWORD with the URL-encoded existing PostgreSQL password. Keep the original password for an initialized volume.
 
 ```powershell
 npx.cmd --yes npm@11 ci
+if (!(Test-Path .env)) {
+  $password = node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+  (Get-Content .env.example) -replace '^POSTGRES_PASSWORD=$', "POSTGRES_PASSWORD=$password" -replace ':PASSWORD@', ":$password@" | Set-Content -Encoding ascii .env
+}
+docker compose up -d --wait
+npm.cmd run db:generate
+npm.cmd run db:migrate
+npm.cmd run db:seed
+npm.cmd run db:seed
 npm.cmd run typecheck
 npm.cmd run lint
 npm.cmd run format:check
 npm.cmd test
+npm.cmd run test:integration
 npm.cmd run build
 npm.cmd start
 ```
 
-For development use `npm.cmd run dev` instead of build/start. The API runs with defaults without .env. In another terminal run
+Seed upserts one local development tenant, user and queue. No API key or job is created. Repeat db:migrate to check that no migrations remain. Integration tests require local stores, exercise the actual clients and roll back fixture writes. The default test command skips those cases. For development use npm.cmd run dev instead of build/start.
+
+In another terminal run
 
 ```powershell
 curl.exe -i http://localhost:3000/health
@@ -23,23 +35,7 @@ curl.exe -i http://localhost:3000/readyz
 curl.exe -i -H "X-Request-ID: local-test" http://localhost:3000/missing
 ```
 
-Expect 200 with ok, ok and ready respectively. Expect 404 NOT_FOUND with local-test in the header and error. Press Ctrl+C in the server terminal and check the drain and close logs.
-
-For local stores start Docker Desktop. Generate a local password on first setup only. If .env already exists, retain it and ensure POSTGRES_PASSWORD is set. The database initializes its password only on an empty volume.
-
-```powershell
-if (!(Test-Path .env)) {
-  $password = node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
-  (Get-Content .env.example) -replace '^POSTGRES_PASSWORD=$', "POSTGRES_PASSWORD=$password" | Set-Content -Encoding ascii .env
-}
-docker compose config --quiet
-docker compose up -d --wait
-docker compose exec -T postgres psql -U postgres -d queueguard -c 'SELECT 1'
-docker compose exec -T redis redis-cli ping
-docker compose stop
-```
-
-Expect one row and PONG. Local ports 5432 and 6379 bind to loopback only. Use on a trusted development machine. Redis has no local authentication. Volumes persist after stop.
+Expect 200 with ok, ok and ready once connected. Expect 404 NOT_FOUND with local-test in the header and error. To test recovery on an idle local instance, stop only the project Redis container with docker compose stop redis. Expect 503 on /readyz and 200 on /health. Run docker compose up -d --wait redis and poll until ready. Repeat with postgres. Press Ctrl+C to drain the server and close clients. Use docker compose stop to stop both stores. Named volumes persist. Use loopback ports 5432 and 6379 only on trusted development machines.
 
 ## Phase 0 verification
 

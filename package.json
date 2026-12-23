@@ -14,13 +14,20 @@
     "lint": "eslint .",
     "format": "prettier --write src tests *.ts *.js *.json compose.yaml",
     "format:check": "prettier --check src tests *.ts *.js *.json compose.yaml",
-    "test": "vitest run"
+    "test": "vitest run",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate deploy",
+    "db:seed": "node --env-file-if-exists=.env src/main/seed.ts",
+    "test:integration": "node --env-file-if-exists=.env node_modules/vitest/vitest.mjs run tests/stores.test.ts"
   },
   "dependencies": {
+    "@prisma/client": "6.19",
     "cors": "^2.8.5",
     "express": "^5.1.0",
     "helmet": "^8.1.0",
+    "ioredis": "^5.11.1",
     "pino": "^10.0.0",
+    "prisma": "6.19",
     "zod": "^4.1.0"
   },
   "devDependencies": {
@@ -35,5 +42,11 @@
     "typescript": "~5.9.2",
     "typescript-eslint": "^8",
     "vitest": "^4"
+  },
+  "overrides": {
+    "@prisma/config": {
+      "deepmerge-ts": "8.0.3",
+      "effect": "3.22.6"
+    }
   }
 }
