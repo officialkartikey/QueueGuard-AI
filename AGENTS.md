@@ -41,3 +41,7 @@ Build a production-oriented reliable distributed job queue with intelligent dead
 ## Phase 5 invariants
 
 Keep failure and expiry on the same transactional retry path. Preserve rootId across manual retries and never return attempt tokens from history. Use deterministic queue clocks for retry tests.
+
+## Phase 4 worker invariants
+
+Keep managed worker leases bounded by the original attempt deadline. Preserve token fencing and backpressure. Register only reviewed handlers with strict input schemas and cooperative cancellation. Never resolve executable code or webhook destinations from payloads.

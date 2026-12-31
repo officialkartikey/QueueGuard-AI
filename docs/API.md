@@ -1,5 +1,19 @@
 # QueueGuard API
 
+## Phase 4 distributed workers
+
+Use POST /v1/jobs on a dedicated worker queue. No new HTTP routes are required. Existing HTTP claim clients keep their original full timeout. For standalone workers the job summary deadline shows current lease expiry and GET /v1/jobs/:id/attempts shows the immutable execution deadline. Success event data includes result. Worker UUIDs appear in attempt history.
+
+| Type | Strict payload | Behavior |
+|---|---|---|
+| demo.email | {"to":"demo@example.org","durationMs":100} | Demonstration only, sends no mail |
+| demo.image | {"width":640,"height":480,"durationMs":100} | Demonstration only, computes pixel count without opening files |
+| data.process | {"values":[2,4]} | Sum and count |
+| report.generate | {"values":[2,4]} | CSV with count, minimum, maximum and mean |
+| webhook.deliver | {"event":"report.ready","message":"done"} | Actual HTTPS JSON POST to the configured receiver only |
+
+Simulation duration is optional, 0-30000 ms, default 100. Dimensions are integers 1-8192. Supply 1-4096 finite numbers of magnitude at most 1e9. Webhook event accepts 1-64 letters, digits, dots, underscores or hyphens and message accepts up to 1024 characters. Configure WORKER_WEBHOOK_URL only for a trusted receiver with appropriate network egress restrictions. Empty disables delivery and yields PERMANENT. Redirects are rejected. HTTP 408, 429 and 5xx are retryable. Invalid payloads, extra keys and unregistered types yield VALIDATION during execution.
+
 ## Phase 5 automatic retries
 
 Under /v1, POST /jobs accepts maxAttempts (1-20 including initial execution, default 5) and optional retry object {"strategy":"exponential","baseDelayMs":1000,"maxDelayMs":60000,"jitter":0.2} showing defaults. Strategy also accepts fixed. Both delays are integer milliseconds 1-86400000. Jitter is 0-1, zero disables it. Summaries expose retry, rootId and parentId.

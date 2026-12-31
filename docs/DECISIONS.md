@@ -1,5 +1,9 @@
 # Phase 0 decisions
 
+## Phase 4 distributed workers
+
+Reuse the existing queue engine in a trusted worker process to share atomic admission, retry policy and settlement. Store worker presence and renewable ownership in PostgreSQL to keep fencing and attempt updates under one lock. The immutable deadline caps every renewal. A fresh UUID per launch avoids transferring ownership across restarts. Slot-based polling bounds outstanding claims without a prefetch buffer. The fixed handler registry has no dynamic imports, shell execution or payload-selected destinations.
+
 ## Phase 5 automatic retries
 
 Reuse Job.policy JSON and default absent retry settings on read so legacy submissions keep their request fingerprints. Workers classify failures using a closed list and send no exception text. Persistent transient failures exhaust the budget. Validation errors stop immediately because repeating unchanged input is unlikely to help. A manual retry preserves the original dead letter and attempt numbers. A parent row lock and existing unique tenant/parent constraint prevent multiple child jobs even after a lost HTTP response.

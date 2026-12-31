@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, fork } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 
 import { beforeAll, afterAll, it, expect, describe, vi } from "vitest";
@@ -17,6 +17,7 @@ describe.runIf(process.env.npm_lifecycle_event === "test:integration")(
   () => {
     let stores: ReturnType<typeof openStores>;
     let service: Engine;
+    let databaseUrl: string;
     let time = Date.UTC(2040, 0, 1);
 
     const tenant = randomUUID(),
@@ -39,6 +40,7 @@ describe.runIf(process.env.npm_lifecycle_event === "test:integration")(
       const isolated = new URL(config.DATABASE_URL);
       isolated.searchParams.set("schema", "test_" + tenant.replaceAll("-", ""));
       config.DATABASE_URL = isolated.href;
+      databaseUrl = isolated.href;
       execFileSync(
         process.execPath,
         ["node_modules/prisma/build/index.js", "migrate", "deploy"],
@@ -436,5 +438,109 @@ describe.runIf(process.env.npm_lifecycle_event === "test:integration")(
         .send({ token: claim.body.data.token })
         .expect(200);
     });
+
+    it("runs independent processes, renews, fences a killed worker and drains its replacement", async () => {
+      const q = await queue();
+      const live = engine(stores.db, stores.redis, logger);
+      const start = () =>
+        fork("src/main/worker.ts", [], {
+          execArgv: [],
+          env: {
+            ...process.env,
+            DATABASE_URL: databaseUrl,
+            WORKER_TENANT: tenant,
+            WORKER_QUEUE: q.name,
+            WORKER_CONCURRENCY: "1",
+            WORKER_WEBHOOK_URL: "",
+            LOG_LEVEL: "warn",
+            SHUTDOWN_TIMEOUT_MS: "20000",
+          },
+        });
+      const children = [start(), start()];
+      const where = { tenantId: tenant, name: "runtime:" + q.name };
+      const poll = { timeout: 20000, interval: 150 };
+      try {
+        await vi.waitFor(
+          async () => expect(await live.db.worker.count({ where })).toBe(2),
+          poll,
+        );
+        const submit = (durationMs: number, timeoutMs = 20000) =>
+          live.enqueue(
+            tenant,
+            randomUUID(),
+            input(q.name, {
+              type: "demo.image",
+              payload: { width: 10, height: 20, durationMs },
+              timeoutMs,
+              maxAttempts: timeoutMs === 1000 ? 1 : 2,
+              retry: { baseDelayMs: 20, jitter: 0 },
+            }),
+          );
+        await Promise.all([submit(7300), submit(7300)]);
+        const jobs = () =>
+          live.db.job.findMany({
+            where: { queueId: q.id },
+            include: { attempts: true },
+          });
+        await vi.waitFor(
+          async () =>
+            expect(
+              (await jobs()).filter((j) => j.state === "running"),
+            ).toHaveLength(2),
+          poll,
+        );
+        const initial = await jobs();
+        expect(new Set(initial.map((j) => j.attempts[0]!.workerId)).size).toBe(
+          2,
+        );
+        await submit(1800, 1000);
+        expect((await jobs()).filter((j) => j.state === "queued")).toHaveLength(
+          1,
+        );
+        expect(children[0]!.kill("SIGKILL")).toBe(true);
+        await vi.waitFor(async () => {
+          await live.tick();
+          const rows = await jobs();
+          expect(rows.filter((j) => j.state === "succeeded")).toHaveLength(1);
+          expect(rows.filter((j) => j.attemptCount === 2)).toHaveLength(1);
+        }, poll);
+        const recovered = (await jobs()).find((j) => j.attemptCount === 2)!;
+        const old = recovered.attempts.find((a) => a.number === 1)!;
+        expect(old.outcome).toBe("expired");
+        expect(
+          (
+            await live.db.worker.findUniqueOrThrow({
+              where: { id: old.workerId },
+            })
+          ).stoppedAt,
+        ).toBeTruthy();
+        for (const action of [
+          () => live.acknowledge(tenant, recovered.id, old.workerId, old.id),
+          () => live.renew(tenant, old.workerId, recovered.id, old.id),
+        ])
+          await expect(action()).rejects.toMatchObject({ status: 409 });
+        children[1]!.send("shutdown");
+        await vi.waitFor(async () => {
+          await live.tick();
+          expect(children[1]!.exitCode).toBe(0);
+          expect(
+            (await jobs()).filter((j) => j.state === "succeeded"),
+          ).toHaveLength(2);
+          expect(
+            (await jobs()).filter(
+              (j) => j.state === "dead" && j.errorCode === "TIMEOUT",
+            ),
+          ).toHaveLength(1);
+          expect(
+            await live.db.worker.count({
+              where: { ...where, stoppedAt: null },
+            }),
+          ).toBe(0);
+        }, poll);
+      } finally {
+        for (const child of children)
+          if (child.exitCode === null && !child.killed) child.kill();
+      }
+    }, 65000);
   },
 );

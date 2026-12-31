@@ -1,5 +1,34 @@
 # Testing
 
+## Phase 4 distributed workers
+
+With local .env configured, run docker compose up -d, npm.cmd run db:migrate, npm.cmd run db:seed, npm.cmd run build and npm.cmd run start:api. Use a fresh queue for this walkthrough. In a second PowerShell window run the following.
+
+```powershell
+$base = 'http://localhost:3000/v1'
+$key = node --env-file=.env src/main/key.ts
+$headers = @{Authorization="Bearer $key"}
+$name = 'workers-' + [guid]::NewGuid().ToString()
+Invoke-RestMethod -Method Post -Uri "$base/queues" -Headers $headers -ContentType application/json -Body (@{name=$name} | ConvertTo-Json)
+$name
+```
+
+In each of two further PowerShell windows set $env:WORKER_QUEUE to the printed name, $env:WORKER_TENANT to 'local-development' and $env:WORKER_CONCURRENCY to '1'. Run npm.cmd run start:worker in each. Return to the second window.
+
+```powershell
+$ids = 1..2 | ForEach-Object {
+  $headers['Idempotency-Key'] = [guid]::NewGuid().ToString()
+  $body = @{queue=$name;type='demo.image';payload=@{width=640;height=480;durationMs=9000};timeoutMs=20000} | ConvertTo-Json -Depth 5
+  (Invoke-RestMethod -Method Post -Uri "$base/jobs" -Headers $headers -ContentType application/json -Body $body).data.id
+}
+Start-Sleep -Seconds 12
+foreach ($id in $ids) {
+  (Invoke-RestMethod -Uri "$base/jobs/$id/attempts" -Headers $headers).data
+}
+```
+
+Expect two distinct worker IDs with one succeeded attempt each. Use Ctrl+C to drain workers. Run npm.cmd run test:integration for the isolated forced termination test. It forks two real Node processes, kills one, drives API maintenance, checks stale ownership rejection, and drains the survivor via IPC. npm.cmd test covers strict handler schemas and mocked webhook responses without external delivery.
+
 ## Phase 5 automatic retries
 
 Run npm.cmd test and npm.cmd run test:integration against local stores. The queue tests inject a clock for promotion and expiry. Redis reservation time remains real. Concurrent reports and ticks must leave one member. Tests cover successful recovery, exhaustion, immediate validation rejection, manual replay and cancellation.

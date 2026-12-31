@@ -1,5 +1,15 @@
 # QueueGuard AI architecture
 
+## Phase 4 distributed workers
+
+This section takes precedence over earlier worker designs. Each trusted standalone Node process connects directly to PostgreSQL and Redis, selects one enabled tenant and queue by name, and creates a fresh Worker UUID. Run at least one API replica for maintenance. Each execution slot claims only when free and backs off with jitter while idle or unavailable. The default is four slots per process, configurable from 1 to 32. Bound total replicas and slots to available store connections and receiver capacity.
+
+Redis Lua reserves a candidate. A PostgreSQL transaction validates queue, job version and eligibility, records the attempt and installs its UUID as the ownership token. The Redis reservation protects admission. PostgreSQL owns execution leases. Managed attempts have a six-second lease capped at the immutable JobAttempt.deadline. Renewals check tenant, worker freshness, running attempt, token and unexpired lease under a job lock. Renewals update only leaseUntil. They do not bump lifecycle versions. A local abort timer subtracts renewal round-trip time. Handlers are cooperative, with bounded synchronous inputs. Success and failure still require live token ownership under lock.
+
+Every two seconds workers heartbeat independently and refresh long-running leases. After six seconds without heartbeat, API maintenance marks runtime workers stopped. Job lease expiry drives Phase 5 recovery as TIMEOUT. A stale attempt cannot settle a replacement. SIGINT and SIGTERM stop new polling and drain admitted work with heartbeats until SHUTDOWN_TIMEOUT_MS, then force exit. A heartbeat failure initiates shutdown with a failing exit status. Structured logs include worker, queue, job, attempt and outcome without payloads or tokens.
+
+Use dedicated worker queues. Delivery is at least once. A webhook receiver must deduplicate Idempotency-Key by rootId, including when a request completes after local cancellation.
+
 ## Phase 5 automatic retries
 
 This section supersedes earlier retry designs. PostgreSQL owns the policy snapshot, attempt budget, deadlines, history and due time. Claim charges one attempt. Both worker failure and lease expiry lock the job and close the attempt in the transaction that changes state, writes the event and outbox, and creates a dead letter if terminal. Only the first transition samples jitter. The scheduler locks and rechecks before promotion. Redis Lua atomically replaces delayed and ready membership, rejects older versions and preserves live reservations. Publication is eventually consistent across stores. PostgreSQL fences stale claims. Delivery remains at least once. Deduplicate external effects by rootId and step across manual retries.
@@ -8,7 +18,7 @@ For failed attempt n starting at 1, B = min(maxDelayMs, baseDelayMs * factor), w
 
 ## Phase 3 implemented queue
 
-This section supersedes earlier design sections for the current runtime. The design below still includes future handlers, heartbeats, analysis, telemetry and deployment. HTTP replicas run a non-overlapping maintenance tick every 500 ms. No user code runs inside the API. External consumers poll, perform idempotent work and acknowledge using the same worker credential and the returned attempt token.
+This section supersedes earlier design sections for the current runtime. The design below still includes future analysis, telemetry and deployment. HTTP replicas run a non-overlapping maintenance tick every 500 ms. No user code runs inside the API. External consumers poll, perform idempotent work and acknowledge using the same worker credential and the returned attempt token.
 
 ### Redis keys and complexity
 
@@ -31,7 +41,7 @@ Hash operations are expected O(1). Projection, reservation and release each perf
 2. Eager Redis projection runs after commit. Each transition appends one event and one outbox row. Dispatchers lease unpublished rows with SKIP LOCKED and a token for 30 seconds, reread the job and mark only their own dispatch. Redis errors defer retry five seconds. A crash after Redis and before marking leaves a repeatable projection. Equal-version repair preserves live reservations. A separate active-row scan restores lost membership even for published work.
 3. Promotion checks PostgreSQL time under a job lock. Redis ordering covers currently projected eligible work. Delayed work can be late by one or more maintenance ticks. Priority is non-preemptive. Constant higher-priority arrivals can starve lower priorities.
 4. Lua removes one ready member and installs its token atomically. Admission takes a shared queue row lock, checks pause, then locks the job and validates tenant, queue, version, state, due time and budget. Cancellation locks the same job and checks the submitted version. A pause blocks later admissions and permits previously admitted work to finish. Redis ownership is checked before returning payload. An abandoned reservation expires and repair restores queued work without consuming an attempt. After admission the database token and hard deadline govern completion even if Redis restarts.
-5. Ack requires the same worker key, matching token and live deadline under lock. Repeated successful acknowledgements are safe. A lost response after admission can consume an attempt. At timeout the scanner closes the attempt and moves to retry_wait according to the retry policy, or dead with a dead letter record at the attempt limit. Late acknowledgements conflict. No lease renewal exists yet. A timeout cannot stop an external side effect. Consumers must deduplicate effects by rootId and step. Delivery is at least once within the configured budget.
+5. Ack requires the same worker key, matching token and live deadline under lock. Repeated successful acknowledgements are safe. A lost response after admission can consume an attempt. At timeout the scanner closes the attempt and moves to retry_wait according to the retry policy, or dead with a dead letter record at the attempt limit. Late acknowledgements conflict. Standalone workers renew leases. A timeout cannot stop an external side effect. Consumers must deduplicate effects by rootId and step. Delivery is at least once within the configured budget.
 
 Legal edges are scheduled or retry_wait to queued, queued to running, running to succeeded, retry_wait or dead, and scheduled, retry_wait or queued to cancelled. Terminal rows cannot transition. PostgreSQL owns status and statistics even while Redis is unavailable. When directly reachable the API can accept durable submissions while readiness is 503. Claims require Redis.
 

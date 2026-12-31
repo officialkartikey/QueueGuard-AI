@@ -18,4 +18,8 @@ Implemented authenticated queue and job REST routes, priority reservation in Lua
 
 ## Phase 5 - automatic retries
 
-Phase 5 added retry scheduling, classification, failure reporting, attempt history, manual retry and cancellation coverage. Verified 21 default and 15 integration tests, typecheck, lint, format and build. No migration or environment change. External worker runtime, heartbeat renewal, broader dead letter APIs, analysis, sockets and deployment remain pending. Stop for approval.
+Phase 5 added retry scheduling, classification, failure reporting, attempt history, manual retry and cancellation coverage. Verified 21 default and 15 integration tests, typecheck, lint, format and build. No migration or environment change. Broader dead letter APIs, analysis, sockets and deployment remain pending. Stop for approval.
+
+## Phase 4 - distributed worker runtime (completed after Phase 5)
+
+Implemented independent processes, bounded concurrency, worker registration and heartbeat, renewable fenced leases, execution cancellation, stale recovery, graceful drain, structured logs and five handlers. Verified 24 default and 16 integration tests including real process termination. Type checking, lint, build and formatting passed. No schema change. Real external webhook delivery and production load remain untested. Broader dead letter APIs, analysis, sockets and deployment remain pending. Stop for approval.

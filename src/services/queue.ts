@@ -14,6 +14,7 @@ import {
   type Submission,
 } from "../domain/queue.ts";
 
+export const leaseMs = 6000;
 type Tx = Prisma.TransactionClient;
 async function databaseClock(tx: Tx) {
   const [row] = await tx.$queryRaw<
@@ -138,7 +139,12 @@ export function engine(
     await publish(j);
     return summary(j);
   }
-  async function claim(tenantId: string, queueId: string, workerId: string) {
+  async function claim(
+    tenantId: string,
+    queueId: string,
+    workerId: string,
+    managed = false,
+  ) {
     const queue = await db.queue.findFirst({
       where: { id: queueId, tenantId },
     });
@@ -166,11 +172,23 @@ export function engine(
       )
         return null;
       const deadline = new Date(now.getTime() + summary(job).timeoutMs);
-      await tx.worker.upsert({
-        where: { tenantId_id: { tenantId, id: workerId } },
-        create: { tenantId, id: workerId, name: workerId },
-        update: { lastSeenAt: now },
-      });
+      if (managed) {
+        const live = await tx.worker.findFirst({
+          where: {
+            tenantId,
+            id: workerId,
+            stoppedAt: null,
+            lastSeenAt: { gt: new Date(now.getTime() - leaseMs) },
+            tenant: { enabled: true },
+          },
+        });
+        if (!live) throw conflict();
+      } else
+        await tx.worker.upsert({
+          where: { tenantId_id: { tenantId, id: workerId } },
+          create: { tenantId, id: workerId, name: workerId },
+          update: { lastSeenAt: now, stoppedAt: null },
+        });
       await tx.jobAttempt.create({
         data: {
           id: token,
@@ -186,7 +204,9 @@ export function engine(
       return move(tx, job, "running", {
         attemptCount: { increment: 1 },
         activeToken: token,
-        leaseUntil: deadline,
+        leaseUntil: managed
+          ? new Date(Math.min(deadline.getTime(), now.getTime() + leaseMs))
+          : deadline,
         errorCode: null,
       });
     });
@@ -204,11 +224,51 @@ export function engine(
       throw new NotReadyError();
     return { ...summary(j), token, payload: j.payload };
   }
+
+  async function renew(
+    tenantId: string,
+    workerId: string,
+    id: string,
+    token: string,
+  ) {
+    return db.$transaction(async (tx) => {
+      const job = await lockJob(tx, tenantId, id);
+      const attempt = await tx.jobAttempt.findFirst({
+        where: {
+          tenantId,
+          workerId,
+          jobId: id,
+          id: token,
+          outcome: "running",
+          worker: { stoppedAt: null },
+          tenant: { enabled: true },
+        },
+        include: { worker: { select: { lastSeenAt: true } } },
+      });
+      const now = (await clock(tx)).getTime();
+      if (
+        !attempt ||
+        attempt.worker.lastSeenAt.getTime() + leaseMs <= now ||
+        job.activeToken !== token ||
+        !job.leaseUntil ||
+        job.leaseUntil.getTime() <= now ||
+        attempt.deadline.getTime() <= now
+      )
+        throw conflict();
+      const remaining = Math.min(leaseMs, attempt.deadline.getTime() - now);
+      await tx.job.update({
+        where: { id, activeToken: token },
+        data: { leaseUntil: new Date(now + remaining) },
+      });
+      return remaining;
+    });
+  }
   async function acknowledge(
     tenant: string,
     id: string,
     workerId: string,
     token: string,
+    details: Prisma.InputJsonObject = {},
   ) {
     const j = await db.$transaction(async (tx) => {
       const job = await lockJob(tx, tenant, id);
@@ -225,11 +285,13 @@ export function engine(
         where: { id: token },
         data: { endedAt: now, outcome: "succeeded" },
       });
-      return move(tx, job, "succeeded", {
-        finishedAt: now,
-        activeToken: null,
-        leaseUntil: null,
-      });
+      return move(
+        tx,
+        job,
+        "succeeded",
+        { finishedAt: now, activeToken: null, leaseUntil: null },
+        details,
+      );
     });
     await publish(j);
     return summary(j);
@@ -390,6 +452,14 @@ export function engine(
   let cursor = "";
   async function tick() {
     const now = await clock(db);
+    await db.worker.updateMany({
+      where: {
+        name: { startsWith: "runtime:" },
+        stoppedAt: null,
+        lastSeenAt: { lte: new Date(now.getTime() - leaseMs) },
+      },
+      data: { stoppedAt: now },
+    });
     const due = await db.job.findMany({
       where: {
         OR: [
@@ -442,6 +512,6 @@ export function engine(
     for (const job of batch) await publish(job);
     cursor = batch.length === 50 ? batch[49]!.id : "";
   }
-  return { db, enqueue, cancel, claim, acknowledge, fail, retry, tick };
+  return { db, enqueue, cancel, claim, renew, acknowledge, fail, retry, tick };
 }
 export type Engine = ReturnType<typeof engine>;
