@@ -1,3 +1,4 @@
+import { circuit } from "../domain/circuit.ts";
 import { z } from "zod";
 import type { Redis } from "ioredis";
 import {
@@ -111,7 +112,7 @@ export function analysisOptions(
   if (!credentials.success) return { timeoutMs, misconfigured: true };
   return {
     timeoutMs,
-    provider: chat(credentials.data),
+    provider: protectedProvider(chat(credentials.data)),
     permit: async () =>
       Number(
         await redis.eval(
@@ -155,4 +156,12 @@ export async function analyze(data: Evidence, options: AnalysisOptions) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+function protectedProvider(provider: AnalysisProvider): AnalysisProvider {
+  const guard = circuit();
+  return {
+    model: provider.model,
+    analyze: (data, signal) => guard(() => provider.analyze(data, signal)),
+  };
 }

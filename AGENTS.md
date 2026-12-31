@@ -53,3 +53,7 @@ Keep replay controls shared across job and DLQ routes. Preserve the original fai
 ## Phase 7 analysis invariants
 
 Keep model calls off the queue execution path. Send only allowlisted evidence and treat all provider data as untrusted. Validate advice with strict Zod schemas. Require an explicit operator choice and separate execution. Audit outcomes atomically. Infrastructure changes remain manual.
+
+## Phase 8 reliability invariants
+
+Keep SQL admission authoritative after Redis reservation. Apply capacity checks to every new root and replay child. Preserve bounded recovery budgets and document crash windows in docs/RELIABILITY.md. Keep fault injection confined to isolated local tests. Never claim exactly-once delivery.

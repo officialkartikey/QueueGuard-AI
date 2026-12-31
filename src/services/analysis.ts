@@ -212,7 +212,7 @@ export function analysisService(engine: Engine, options: AnalysisOptions) {
           } catch (error) {
             await tx.$executeRaw`ROLLBACK TO SAVEPOINT approved_recovery`;
             next.phase =
-              error instanceof AppError && error.status === 409
+              error instanceof AppError && [409, 429].includes(error.status)
                 ? "blocked"
                 : "failed";
           }

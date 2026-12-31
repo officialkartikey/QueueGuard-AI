@@ -1,5 +1,36 @@
 # Testing
 
+## Phase 8 reliability
+
+From the repository root in PowerShell, use a local development .env with PostgreSQL and Redis URLs pointing at localhost or 127.0.0.1 without query parameters. Keep NODE_ENV set to development or test. Use local Compose stores only.
+
+```powershell
+docker compose up -d --no-recreate
+npm.cmd run db:migrate
+npm.cmd run typecheck
+npm.cmd run lint
+npm.cmd run format:check
+npm.cmd run build
+npm.cmd test
+npm.cmd run test:integration
+npm.cmd run test:faults
+```
+
+The fault command runs seven dedicated cases plus the existing real two-worker crash test. The name filter intentionally skips unrelated integration tests. No API or standalone worker needs to be started. The harness uses fresh fault_ and test_ schemas, UUID tenant and queue namespaces, loopback TCP links for test clients and isolated child processes. It leaves test schemas for inspection. It never flushes Redis, stops Compose services or sends real webhooks. One killed worker, an aborted timeout log and skipped nonmatching cases are expected.
+
+| Injection | Expected observation |
+|---|---|
+| Disconnect Redis after reservation | Admission and ACK succeed in PostgreSQL. Further claims fail closed and committed work reappears after reconnect. |
+| Abandon reservation and outbox dispatch | Expired leases repair on a new engine and two claimants produce one first attempt. |
+| Eight producers at capacity one | One new job, seven 429 responses, same-key replay succeeds and an over-capacity DLQ replay creates no child. |
+| Lose ACK after recorded delivery | Expiry creates a new attempt, the stale ACK conflicts and the simulated receiver is called once. |
+| Reject an outbox write | The failed row backs off, untouched leases clear and both jobs converge after retry. |
+| Race ACK with permanent failure | Exactly one settlement wins. Stale webhook execution makes no external call. |
+| Cut PostgreSQL during worker polling | No phantom enqueue. A fresh worker UUID appears and a data job succeeds after restore. |
+| Kill a child worker mid-handler | Survivor renews, recovers the abandoned job, rejects stale tokens, observes an independent timeout and drains gracefully. |
+
+For a manual restart check, run the dedicated queue submission walkthrough in Phase 6 below. After enqueue and before claim, stop the local API with Ctrl+C in its own terminal, restart with npm.cmd run start:api, verify (Invoke-RestMethod http://localhost:3000/readyz).data.status, then resume the claim. Keep the original queue and job IDs. Use only test jobs. Review [RELIABILITY.md](RELIABILITY.md) before testing external delivery.
+
 ## Phase 7 failure analysis and operator recovery
 
 With local stores running and .env configured, use npm.cmd run db:generate, npm.cmd run db:migrate, npm.cmd run db:seed, npm.cmd run build and npm.cmd run start:api for a fresh setup. Stop local processes using the Prisma engine before regeneration on Windows. Skip setup on an updated running API. Leave AI_PROVIDER=rules for local checks.

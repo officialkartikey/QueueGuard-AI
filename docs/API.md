@@ -1,5 +1,11 @@
 # QueueGuard API
 
+## Phase 8 reliability
+
+No fault-injection endpoints are exposed. QUEUE_MAX_ACTIVE is a positive integer up to 1000000, default 10000. Submission and direct replay at capacity return 429 QUEUE_FULL. An over-capacity bulk replay rolls back the whole batch. An approved action that fails the capacity guard is recorded as blocked and returns 409. The API supplies Retry-After of one second for 429 and 503. Use capped exponential backoff with jitter and a finite caller deadline. Repeat an uncertain submission with its original Idempotency-Key and body. Recheck history for commands lacking idempotency keys.
+
+Redis unavailability prevents new claims and can fail readiness. SQL-backed accepted work and settlements can still commit when reachable. A lost claim response cannot safely be reconstructed from the queue. Wait for expiry and recovery. The same token can safely repeat an accepted settlement. External consumers must deduplicate business effects using rootId and a stable operation name.
+
 ## Phase 7 failure analysis and operator recovery
 
 All paths use /v1 and require an operator credential in the same tenant. Keep operator credentials with human reviewers. Give unattended workers only the worker role. Each analysis is explicitly requested. Use the DLQ record ID from GET /dead-letters.

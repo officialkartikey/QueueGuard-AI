@@ -1,3 +1,4 @@
+import { lockCapacity, requireCapacity } from "./admission.ts";
 import type {
   Prisma,
   PrismaClient,
@@ -31,6 +32,7 @@ export function deadLetters(
   lockJob: (tx: Tx, tenant: string, id: string) => Promise<Job>,
   record: (tx: Tx, j: Job, details: Prisma.InputJsonObject) => Promise<Job>,
   publish: (job: Job) => Promise<void>,
+  capacity: number,
 ) {
   const horizon = days * 86400000;
   function view(row: DeadLetterRecord, now: Date) {
@@ -202,7 +204,7 @@ export function deadLetters(
     const lookup = legacy ? { jobId: target.id } : { id: target.id };
     const ref = await tx.deadLetterRecord.findFirst({
       where: { tenantId, ...lookup },
-      select: { jobId: true },
+      select: { jobId: true, job: { select: { queueId: true } } },
     });
     if (!ref) {
       if (legacy) {
@@ -211,6 +213,7 @@ export function deadLetters(
       }
       throw new NotFoundError();
     }
+    if (action === "replay") await lockCapacity(tx, ref.job.queueId);
     const parent = await lockJob(tx, tenantId, ref.jobId);
     const row = await tx.deadLetterRecord.findUniqueOrThrow({
       where: { tenantId_jobId: { tenantId, jobId: parent.id } },
@@ -259,6 +262,8 @@ export function deadLetters(
         })))
     )
       throw conflict();
+    if (action === "replay")
+      await requireCapacity(tx, tenantId, parent.queueId, capacity);
     const updated = await tx.deadLetterRecord.update({
       where: { id: row.id, revision: row.revision },
       data: {
@@ -340,6 +345,14 @@ export function deadLetters(
   ) {
     const jobs = await db.$transaction(
       async (tx) => {
+        if (targets.length > 1) {
+          const rows = await tx.deadLetterRecord.findMany({
+            where: { tenantId: tenant, id: { in: targets.map((t) => t.id) } },
+            select: { job: { select: { queueId: true } } },
+          });
+          for (const q of [...new Set(rows.map((r) => r.job.queueId))].sort())
+            await lockCapacity(tx, q);
+        }
         const result = new Map<string, Job>();
         for (const target of [...targets].sort((a, b) =>
           a.id.localeCompare(b.id),

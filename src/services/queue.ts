@@ -1,3 +1,5 @@
+import { circuit } from "../domain/circuit.ts";
+import { lockCapacity, requireCapacity } from "./admission.ts";
 import { deadLetters } from "./dead-letters.ts";
 import { diagnostic, redact } from "../domain/dead-letter.ts";
 import { retryDelay, type Failure } from "../domain/retry.ts";
@@ -60,11 +62,14 @@ export function engine(
   logger: Logger,
   clock = databaseClock,
   retentionDays = 30,
+  capacity = 10000,
 ) {
   const cache = projection(redis);
+  const eager = circuit(2, 3000);
   async function publish(j: Job) {
+    if (redis.status !== "ready") return;
     try {
-      await cache.put(j);
+      await eager(() => cache.put(j));
     } catch {
       logger.warn({ jobId: j.id }, "Projection deferred to outbox");
     }
@@ -82,6 +87,8 @@ export function engine(
       }
       const queue = await repo.queue(input.queue);
       if (!queue) throw new NotFoundError();
+      await lockCapacity(tx, queue.id);
+      await requireCapacity(tx, tenantId, queue.id, capacity);
       const now = await clock(tx);
       const dueAt = input.runAt ? new Date(input.runAt) : now;
       const id = randomUUID();
@@ -148,6 +155,7 @@ export function engine(
     workerId: string,
     managed = false,
   ) {
+    if (redis.status !== "ready") throw new NotReadyError();
     const queue = await db.queue.findFirst({
       where: { id: queueId, tenantId },
     });
@@ -221,8 +229,7 @@ export function engine(
       if (latest) await publish(latest);
       return null;
     }
-    if (!(await cache.owns(j, token).catch(() => false)))
-      throw new NotReadyError();
+    // The committed attempt is authoritative even if Redis disappears after reservation.
     if (!j.leaseUntil || j.leaseUntil <= (await clock(db)))
       throw new NotReadyError();
     return { ...summary(j), token, payload: j.payload };
@@ -382,10 +389,22 @@ export function engine(
     await publish(j);
     return summary(j);
   }
-  const dlq = deadLetters(db, clock, retentionDays, lockJob, record, publish);
+  const dlq = deadLetters(
+    db,
+    clock,
+    retentionDays,
+    lockJob,
+    record,
+    publish,
+    capacity,
+  );
   async function advance(tenantId: string, id: string) {
     return db.$transaction(async (tx) => {
-      const j = await lockJob(tx, tenantId, id);
+      const locked = await tx.$queryRaw<
+        { id: string }[]
+      >`SELECT id FROM "Job" WHERE id=${id}::uuid AND "tenantId"=${tenantId}::uuid FOR UPDATE SKIP LOCKED`;
+      if (!locked.length) return;
+      const j = await tx.job.findUniqueOrThrow({ where: { id } });
       const now = await clock(tx);
       if (
         (j.state === "scheduled" || j.state === "retry_wait") &&
@@ -410,7 +429,7 @@ export function engine(
     });
   }
   let cursor = "";
-  async function tick() {
+  async function advanceDue() {
     const now = await clock(db);
     await db.worker.updateMany({
       where: {
@@ -420,25 +439,62 @@ export function engine(
       },
       data: { stoppedAt: now },
     });
+    // Independent quotas keep a scheduled backlog from starving expired leases.
+    const select = { tenantId: true, id: true };
+    const expired = await db.job.findMany({
+      where: { state: "running", leaseUntil: { lte: now } },
+      select,
+      take: 50,
+      orderBy: [{ leaseUntil: "asc" }, { id: "asc" }],
+    });
     const due = await db.job.findMany({
       where: {
-        OR: [
-          { state: { in: ["scheduled", "retry_wait"] }, dueAt: { lte: now } },
-          { state: "running", leaseUntil: { lte: now } },
-        ],
+        state: { in: ["scheduled", "retry_wait"] },
+        dueAt: { lte: now },
       },
-      select: { tenantId: true, id: true },
+      select,
       take: 50,
-      orderBy: { dueAt: "asc" },
+      orderBy: [{ dueAt: "asc" }, { id: "asc" }],
     });
-    for (const row of due) await publish(await advance(row.tenantId, row.id));
+    for (const row of [...expired, ...due]) {
+      try {
+        await advance(row.tenantId, row.id);
+      } catch (error) {
+        // A malformed record must not block unrelated expirations.
+        if (
+          error instanceof Error &&
+          "code" in error &&
+          ["P1001", "P1002", "P1008", "P1017", "P2024", "P2028"].includes(
+            String(error.code),
+          )
+        )
+          throw error;
+        logger.error(
+          {
+            jobId: row.id,
+            errorType: error instanceof Error ? error.name : "unknown",
+          },
+          "Transition deferred to next scan",
+        );
+      }
+    }
+  }
+  async function reconcile() {
     if (redis.status !== "ready") return;
+    const now = await databaseClock(db);
     const token = randomUUID();
-    const rows = await db.$queryRaw<{ id: string; jobId: string }[]>`
+    const rows = await db.$queryRaw<
+      { id: string; jobId: string; failures: number }[]
+    >`
  WITH batch AS (SELECT id FROM "OutboxEvent" WHERE "publishedAt" IS NULL AND "nextTryAt"<=now() AND ("dispatchUntil" IS NULL OR "dispatchUntil"<=now()) ORDER BY "nextTryAt",id LIMIT 50 FOR UPDATE SKIP LOCKED)
  UPDATE "OutboxEvent" o SET "dispatchToken"=${token}::uuid,"dispatchUntil"=now()+interval '30 seconds'
- FROM batch b,"JobEvent" e WHERE o.id=b.id AND o."eventId"=e.id RETURNING o.id,e."jobId"`;
+ FROM batch b,"JobEvent" e WHERE o.id=b.id AND o."eventId"=e.id RETURNING o.id,e."jobId",o.failures`;
+    let interrupted = false;
     for (const row of rows) {
+      if (redis.status !== "ready") {
+        interrupted = true;
+        break;
+      }
       const job = await db.job.findUniqueOrThrow({ where: { id: row.jobId } });
       const where = { id: row.id, dispatchToken: token };
       const release = { dispatchUntil: null, dispatchToken: null };
@@ -450,16 +506,35 @@ export function engine(
           data: {
             ...release,
             failures: { increment: 1 },
-            nextTryAt: new Date(now.getTime() + 5000),
+            nextTryAt: new Date(
+              (await databaseClock(db)).getTime() +
+                Math.ceil(
+                  Math.min(60000, 1000 * 2 ** Math.min(6, row.failures)) *
+                    (0.8 + 0.2 * Math.random()),
+                ),
+            ),
           },
         });
         logger.warn({ jobId: job.id }, "Outbox projection failed");
-        continue;
+        interrupted = true;
+        // Do not serially wait for 49 more Redis timeouts. Release unprocessed leases.
+        break;
       }
       await db.outboxEvent.updateMany({
         where,
         data: { ...release, publishedAt: now },
       });
+    }
+    if (interrupted) {
+      await db.outboxEvent.updateMany({
+        where: {
+          id: { in: rows.map((row) => row.id) },
+          dispatchToken: token,
+          publishedAt: null,
+        },
+        data: { dispatchUntil: null, dispatchToken: null },
+      });
+      return;
     }
     const batch = await db.job.findMany({
       where: {
@@ -469,9 +544,35 @@ export function engine(
       orderBy: { id: "asc" },
       take: 50,
     });
-    for (const job of batch) await publish(job);
-    cursor = batch.length === 50 ? batch[49]!.id : "";
+    for (const job of batch) {
+      if (redis.status !== "ready") return;
+      try {
+        await cache.put(job);
+      } catch {
+        logger.warn({ jobId: job.id }, "Reconciliation interrupted");
+        cursor = job.id;
+        return;
+      }
+      cursor = job.id;
+    }
+    if (batch.length < 50) cursor = "";
   }
-  return { db, enqueue, cancel, claim, renew, acknowledge, fail, dlq, tick };
+  async function tick() {
+    await advanceDue();
+    await reconcile();
+  }
+  return {
+    advanceDue,
+    reconcile,
+    db,
+    enqueue,
+    cancel,
+    claim,
+    renew,
+    acknowledge,
+    fail,
+    dlq,
+    tick,
+  };
 }
 export type Engine = ReturnType<typeof engine>;

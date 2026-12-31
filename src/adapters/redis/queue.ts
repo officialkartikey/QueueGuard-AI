@@ -94,17 +94,5 @@ export function projection(redis: Redis) {
         token,
       );
     },
-    async owns(j: Job, token: string) {
-      return (
-        (await redis.eval(
-          clock +
-            `return (redis.call('HGET',KEYS[4],ARGV[1])==ARGV[2] and tonumber(redis.call('ZSCORE',KEYS[5],ARGV[1]) or '0')>now) and 1 or 0`,
-          6,
-          ...keys(j.tenantId, j.queueId),
-          j.id,
-          token,
-        )) === 1
-      );
-    },
   };
 }

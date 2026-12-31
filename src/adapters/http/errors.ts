@@ -30,7 +30,9 @@ function normalize(err: unknown) {
     if (err.code === "P2002")
       return new AppError(409, "CONFLICT", "Already exists");
     if (
-      ["P1001", "P1002", "P1017", "P2024", "P2028", "P2034"].includes(err.code)
+      ["P1001", "P1002", "P1008", "P1017", "P2024", "P2028", "P2034"].includes(
+        err.code,
+      )
     )
       return new NotReadyError();
   }
@@ -56,6 +58,7 @@ export function handleErrors(logger: Logger): ErrorRequestHandler {
   return (err: unknown, _req, res, next) => {
     if (res.headersSent) return next(err);
     const { status, code, message } = normalize(err);
+    if (status === 429 || status === 503) res.setHeader("Retry-After", "1");
     const requestId = res.getHeader("X-Request-ID");
     if (status === 500)
       logger.error(

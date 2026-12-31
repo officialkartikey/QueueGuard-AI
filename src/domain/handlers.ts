@@ -1,3 +1,4 @@
+import { circuit } from "./circuit.ts";
 import { setTimeout as wait } from "node:timers/promises";
 import { z } from "zod";
 import type { Failure } from "./retry.ts";
@@ -19,6 +20,7 @@ const values = z.strictObject({
   values: z.array(z.number().min(-1e9).max(1e9)).min(1).max(4096),
 });
 export function registry(receiver?: string) {
+  const guard = circuit();
   const handlers = new Map<string, Handler>([
     [
       "demo.email",
@@ -80,28 +82,42 @@ export function registry(receiver?: string) {
           })
           .parse(payload);
         if (!receiver) throw new HandlerError("PERMANENT");
-        const response = await fetch(receiver, {
-          method: "POST",
-          redirect: "manual",
-          signal,
-          headers: {
-            "Content-Type": "application/json",
-            "Idempotency-Key": rootId,
+        return guard(
+          async () => {
+            const requestSignal = AbortSignal.any([
+              signal,
+              AbortSignal.timeout(10000),
+            ]);
+            const response = await fetch(receiver, {
+              method: "POST",
+              redirect: "manual",
+              signal: requestSignal,
+              headers: {
+                "Content-Type": "application/json",
+                "Idempotency-Key": rootId,
+              },
+              body: JSON.stringify(body),
+            });
+            await response.body?.cancel().catch(() => undefined);
+            if (!response.ok)
+              throw new HandlerError(
+                response.status === 429
+                  ? "RATE_LIMITED"
+                  : response.status === 408
+                    ? "NETWORK_TIMEOUT"
+                    : response.status >= 500
+                      ? "DEPENDENCY_UNAVAILABLE"
+                      : "PERMANENT",
+              );
+            return { status: response.status };
           },
-          body: JSON.stringify(body),
+          (error) =>
+            !(error instanceof HandlerError && error.code === "PERMANENT"),
+        ).catch((error) => {
+          if (error instanceof Error && error.name === "TimeoutError")
+            throw new HandlerError("NETWORK_TIMEOUT");
+          throw error;
         });
-        await response.body?.cancel();
-        if (!response.ok)
-          throw new HandlerError(
-            response.status === 429
-              ? "RATE_LIMITED"
-              : response.status === 408
-                ? "NETWORK_TIMEOUT"
-                : response.status >= 500
-                  ? "DEPENDENCY_UNAVAILABLE"
-                  : "PERMANENT",
-          );
-        return { status: response.status };
       },
     ],
   ]);

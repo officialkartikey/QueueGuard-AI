@@ -17,6 +17,8 @@ it("defaults and coerces environment values", () => {
   });
 });
 it.each([
+  { QUEUE_MAX_ACTIVE: "0" },
+  { QUEUE_MAX_ACTIVE: "1000001" },
   { PORT: "65536" },
   { PORT: "1.2" },
   { LOG_LEVEL: "verbose" },

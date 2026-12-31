@@ -15,15 +15,24 @@ const service = engine(
   logger,
   undefined,
   config.DLQ_RETENTION_DAYS,
+  config.QUEUE_MAX_ACTIVE,
 );
 let running: Promise<void> | undefined;
+let dispatching: Promise<void> | undefined;
 const scheduler = setInterval(() => {
   if (!running)
     running = service
-      .tick()
+      .advanceDue()
       .catch(() => logger.error("Queue maintenance failed"))
       .finally(() => {
         running = undefined;
+      });
+  if (!dispatching)
+    dispatching = service
+      .reconcile()
+      .catch(() => logger.error("Queue projection failed"))
+      .finally(() => {
+        dispatching = undefined;
       });
 }, 500);
 const app = createApp(
@@ -57,7 +66,7 @@ function shutdown(signal: string) {
       logger.error({ err: error }, "Shutdown failed");
       process.exitCode = 1;
     }
-    Promise.resolve(running)
+    Promise.all([running, dispatching])
       .then(() => stores.close())
       .then(() => logger.info("Closed"))
       .catch(() => {

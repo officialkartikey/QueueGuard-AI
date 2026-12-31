@@ -1,5 +1,11 @@
 # Phase 0 decisions
 
+## Phase 8 reliability
+
+Removed the Redis ownership check after SQL admission. Redis may disappear between commit and response. The PostgreSQL lock and version predicate already select the winner and fence subsequent attempts. Separate maintenance loops prevent Redis timeouts from delaying durable expiry decisions. Active-count checks share ordered transaction locks so admission across replicas covers both submissions and replays. Registration and settlement retries have finite budgets. Outbox and reconnect loops are long-lived repair services with bounded work per pass. Abandoning durable repair at a fixed retry count could strand accepted jobs.
+
+Use a PostgreSQL receipt for confirmed webhooks, plus receiver-side deduplication for the unavoidable gap before confirmation. A SQL transaction is never held across the HTTP request. See [RELIABILITY.md](RELIABILITY.md) for the failure matrix and known limitations.
+
 ## Phase 7 failure analysis and operator recovery
 
 Use operator-triggered analysis to control outbound disclosure and cost. Rules are the default. A malformed provider setting must not block queue startup. The model can select predefined classifications, probable cause codes, retry strategies and recovery actions. The server supplies the explanation and computes policy changes. Zod rejects unknown keys, conflicting retry strategies, duplicate actions and confidence outside [0,1]. Validation and permanent failures cannot receive a replay recommendation. Confidence is a heuristic or model estimate, with no calibration guarantee.
