@@ -16,4 +16,6 @@ Implemented Prisma models, initial migration, repositories, transaction retries,
 
 Implemented authenticated queue and job REST routes, priority reservation in Lua, delayed promotion, pause and resume, fenced acknowledgement, timeout expiry, cancellation, idempotency, bounded pagination, queue statistics and outbox repair. No new migration or environment settings required. Type checks, lint, format, build, 20 default tests and 12 local integration tests passed.
 
-Await explicit approval. External worker execution, heartbeat renewal, general failure retries, dead letter recovery APIs, analysis, sockets and deployment remain pending.
+## Phase 5 - automatic retries
+
+Phase 5 added retry scheduling, classification, failure reporting, attempt history, manual retry and cancellation coverage. Verified 21 default and 15 integration tests, typecheck, lint, format and build. No migration or environment change. External worker runtime, heartbeat renewal, broader dead letter APIs, analysis, sockets and deployment remain pending. Stop for approval.

@@ -1,12 +1,40 @@
 # Testing
 
+## Phase 5 automatic retries
+
+Run npm.cmd test and npm.cmd run test:integration against local stores. The queue tests inject a clock for promotion and expiry. Redis reservation time remains real. Concurrent reports and ticks must leave one member. Tests cover successful recovery, exhaustion, immediate validation rejection, manual replay and cancellation.
+
+With local .env configured and seeded as below, run npm.cmd run build then npm.cmd start. In a second PowerShell window at the project root, use the configured port (default 3000).
+
+```powershell
+$base = 'http://localhost:3000/v1'
+$key = node --env-file=.env src/main/key.ts
+$headers = @{Authorization="Bearer $key"}
+function Send-QueueGuardPost($path,$body) {
+  (Invoke-RestMethod -Method Post -Uri "$base/$path" -Headers $headers -ContentType application/json -Body ($body | ConvertTo-Json -Depth 6)).data
+}
+$name = [guid]::NewGuid().ToString()
+$q = Send-QueueGuardPost 'queues' @{name=$name}
+$headers['Idempotency-Key'] = $name
+$j = Send-QueueGuardPost 'jobs' @{queue=$name;type='task';payload=@{};maxAttempts=2;retry=@{strategy='fixed';baseDelayMs=1000;jitter=0}}
+$claim = "queues/$($q.id)/claim"
+$path = "jobs/$($j.id)"
+$a = Send-QueueGuardPost $claim @{}
+$wait = Send-QueueGuardPost "$path/fail" @{token=$a.token;errorCode='NETWORK_TIMEOUT'}
+$wait.state
+Start-Sleep -Seconds 2
+$b = Send-QueueGuardPost $claim @{}
+Send-QueueGuardPost "$path/ack" @{token=$b.token}
+(Invoke-RestMethod -Uri "$base/$path/attempts" -Headers $headers).data
+```
+
+Expect retry_wait, then succeeded with failed and succeeded attempts. If promotion is delayed, repeat the claim until it returns a job. To check exhaustion, repeat with a new queue and replace ack with fail using the second token and NETWORK_TIMEOUT. Expect dead. POST to the dead job's retry route twice with its version and a reason. Both responses should have the same child ID.
+
 ## Phase 3 queue verification
 
 Use the setup commands in Phase 2 below including db:seed. Start the API with npm.cmd run build followed by npm.cmd start. In a second PowerShell terminal run the following. Keep the generated credential private. The local helper creates a 24-hour key and a local test user with all four roles. Each run creates a separate development queue.
 
-```powershell
-undefined
-```
+Use the Phase 5 PowerShell example above with a future runAt in UTC and wait until due before claiming. Skip the failure step and acknowledge the first claim.
 
 Expect scheduled, running and succeeded with one successful job. Replay the same submission and key to receive the original snapshot. GET the job to see its current state. Test pause with POST /v1/queues/:id/pause and resume with POST /v1/queues/:id/resume.
 

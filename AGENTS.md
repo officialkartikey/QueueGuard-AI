@@ -38,3 +38,6 @@ Build a production-oriented reliable distributed job queue with intelligent dead
 2. Maintain AGENTS.md and docs/ARCHITECTURE.md, docs/PROGRESS.md, docs/API.md, docs/TESTING.md and docs/DECISIONS.md. Record completed work and pending tasks in progress. Update relevant documentation and environment variables.
 3. Report actual commands and results, distinguish tested and untested behavior, list all created or modified files, explain important architectural decisions and provide exact manual testing instructions.
 4. Stop and wait for explicit user approval before proceeding.
+## Phase 5 invariants
+
+Keep failure and expiry on the same transactional retry path. Preserve rootId across manual retries and never return attempt tokens from history. Use deterministic queue clocks for retry tests.

@@ -1,3 +1,4 @@
+import { retryDelay, type Failure } from "../domain/retry.ts";
 import { randomUUID } from "node:crypto";
 import type { Job, JobState, Prisma, PrismaClient } from "@prisma/client";
 import type { Redis } from "ioredis";
@@ -14,7 +15,7 @@ import {
 } from "../domain/queue.ts";
 
 type Tx = Prisma.TransactionClient;
-async function clock(tx: Tx) {
+async function databaseClock(tx: Tx) {
   const [row] = await tx.$queryRaw<
     { now: Date }[]
   >`SELECT clock_timestamp() AS now`;
@@ -50,7 +51,12 @@ async function move(
     details,
   );
 }
-export function engine(db: PrismaClient, redis: Redis, logger: Logger) {
+export function engine(
+  db: PrismaClient,
+  redis: Redis,
+  logger: Logger,
+  clock = databaseClock,
+) {
   const cache = projection(redis);
   async function publish(j: Job) {
     try {
@@ -85,7 +91,10 @@ export function engine(db: PrismaClient, redis: Redis, logger: Logger) {
             rootId: id,
             handler: input.type,
             payload: input.payload,
-            policy: { timeoutMs: input.timeoutMs },
+            policy: {
+              timeoutMs: input.timeoutMs,
+              ...(input.retry ? { retry: input.retry } : {}),
+            },
             priority: input.priority,
             maxAttempts: input.maxAttempts,
             dueAt,
@@ -168,6 +177,7 @@ export function engine(db: PrismaClient, redis: Redis, logger: Logger) {
           tenantId,
           jobId: id,
           number: job.attemptCount + 1,
+          createdAt: now,
           workerId,
           deadline,
           outcome: "running",
@@ -224,6 +234,133 @@ export function engine(db: PrismaClient, redis: Redis, logger: Logger) {
     await publish(j);
     return summary(j);
   }
+
+  async function finishFailure(
+    tx: Tx,
+    j: Job,
+    now: Date,
+    error: Failure,
+    expired = false,
+  ) {
+    const { token, errorCode } = error;
+    const delay = retryDelay(
+      summary(j).retry,
+      j.attemptCount,
+      j.maxAttempts,
+      error,
+    );
+    const dueAt = delay === null ? null : new Date(now.getTime() + delay);
+    await tx.jobAttempt.update({
+      where: { id: token },
+      data: {
+        endedAt: now,
+        outcome: expired ? "expired" : "failed",
+        errorCode,
+      },
+    });
+    if (!dueAt)
+      await tx.deadLetterRecord.create({
+        data: {
+          tenantId: j.tenantId,
+          jobId: j.id,
+          reason: errorCode,
+          detail: { attempts: j.attemptCount },
+        },
+      });
+    return move(
+      tx,
+      j,
+      dueAt ? "retry_wait" : "dead",
+      {
+        activeToken: null,
+        leaseUntil: null,
+        errorCode,
+        finishedAt: dueAt ? null : now,
+        dueAt: dueAt ?? j.dueAt,
+      },
+      {
+        attempt: j.attemptCount,
+        errorCode,
+        delayMs: delay,
+        retryAt: dueAt?.toISOString() ?? null,
+      },
+    );
+  }
+  async function fail(
+    tenantId: string,
+    id: string,
+    workerId: string,
+    error: Failure,
+  ) {
+    const j = await db.$transaction(async (tx) => {
+      const job = await lockJob(tx, tenantId, id);
+      const attempt = await tx.jobAttempt.findFirst({
+        where: { tenantId, jobId: id, id: error.token, workerId },
+      });
+      if (!attempt) throw conflict();
+      if (attempt.outcome === "failed" && attempt.errorCode === error.errorCode)
+        return job;
+      const now = await clock(tx);
+      if (
+        job.activeToken !== error.token ||
+        !job.leaseUntil ||
+        job.leaseUntil <= now
+      )
+        throw conflict();
+      return finishFailure(tx, job, now, error);
+    });
+    await publish(j);
+    return summary(j);
+  }
+  async function retry(
+    tenantId: string,
+    parentId: string,
+    version: bigint,
+    reason: string,
+    operator: string,
+  ) {
+    const j = await db.$transaction(async (tx) => {
+      const parent = await lockJob(tx, tenantId, parentId);
+      if (parent.state !== "dead" || parent.version !== version)
+        throw conflict();
+      const existing = await tx.job.findFirst({
+        where: { tenantId, parentId },
+      });
+      if (existing) return existing;
+      const {
+        rootId,
+        queueId,
+        handler,
+        handlerVersion,
+        payload,
+        policy,
+        priority,
+        maxAttempts,
+      } = parent;
+      return record(
+        tx,
+        await tx.job.create({
+          data: {
+            tenantId,
+            parentId,
+            rootId,
+            queueId,
+            handler,
+            handlerVersion,
+            payload: payload as Prisma.InputJsonObject,
+            policy: policy as Prisma.InputJsonObject,
+            priority,
+            maxAttempts,
+            state: "queued",
+            dueAt: await clock(tx),
+          },
+        }),
+        { parentId, reason, operator },
+      );
+    });
+    await publish(j);
+    return summary(j);
+  }
   async function advance(tenantId: string, id: string) {
     return db.$transaction(async (tx) => {
       const j = await lockJob(tx, tenantId, id);
@@ -239,27 +376,13 @@ export function engine(db: PrismaClient, redis: Redis, logger: Logger) {
         j.leaseUntil <= now &&
         j.activeToken
       ) {
-        await tx.jobAttempt.update({
-          where: { id: j.activeToken },
-          data: { endedAt: now, outcome: "expired", errorCode: "TIMEOUT" },
-        });
-        const dead = j.attemptCount >= j.maxAttempts;
-        if (dead)
-          await tx.deadLetterRecord.create({
-            data: {
-              tenantId,
-              jobId: id,
-              reason: "TIMEOUT",
-              detail: { attempts: j.attemptCount },
-            },
-          });
-        return move(tx, j, dead ? "dead" : "retry_wait", {
-          activeToken: null,
-          leaseUntil: null,
-          errorCode: "TIMEOUT",
-          finishedAt: dead ? now : null,
-          dueAt: new Date(now.getTime() + 1000),
-        });
+        return finishFailure(
+          tx,
+          j,
+          now,
+          { token: j.activeToken, errorCode: "TIMEOUT" },
+          true,
+        );
       }
       return j;
     });
@@ -319,6 +442,6 @@ export function engine(db: PrismaClient, redis: Redis, logger: Logger) {
     for (const job of batch) await publish(job);
     cursor = batch.length === 50 ? batch[49]!.id : "";
   }
-  return { db, enqueue, cancel, claim, acknowledge, tick };
+  return { db, enqueue, cancel, claim, acknowledge, fail, retry, tick };
 }
 export type Engine = ReturnType<typeof engine>;

@@ -1,3 +1,4 @@
+import { failure } from "../../domain/retry.ts";
 import { Router, type RequestHandler } from "express";
 import { JobState } from "@prisma/client";
 import { z } from "zod";
@@ -202,6 +203,64 @@ export function routes(engine: Engine) {
         worker,
         token,
       );
+    }),
+  );
+
+  router.post(
+    "/jobs/:id/fail",
+    route("worker", (tenant, worker, req) =>
+      engine.fail(
+        tenant,
+        z.uuid().parse(req.params.id),
+        worker,
+        failure.parse(req.body),
+      ),
+    ),
+  );
+  router.post(
+    "/jobs/:id/retry",
+    route(
+      "operator",
+      (tenant, operator, req) => {
+        const { version, reason } = z
+          .strictObject({
+            version: z.string().regex(/^[1-9]\d{0,18}$/),
+            reason: z.string().trim().min(1).max(500),
+          })
+          .parse(req.body);
+        return engine.retry(
+          tenant,
+          z.uuid().parse(req.params.id),
+          BigInt(version),
+          reason,
+          operator,
+        );
+      },
+      202,
+    ),
+  );
+  router.get(
+    "/jobs/:id/attempts",
+    route("reader", async (tenantId, _, req) => {
+      const job = await db.job.findFirst({
+        where: { tenantId, id: z.uuid().parse(req.params.id) },
+        select: {
+          attempts: {
+            orderBy: { number: "asc" },
+            select: {
+              number: true,
+              workerId: true,
+              createdAt: true,
+              deadline: true,
+              endedAt: true,
+              outcome: true,
+              errorCode: true,
+            },
+          },
+        },
+      });
+      if (!job) throw new NotFoundError();
+      return job.attempts;
     }),
   );
   return router;

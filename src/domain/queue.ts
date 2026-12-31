@@ -1,3 +1,4 @@
+import { retryPolicy } from "./retry.ts";
 import { createHash } from "node:crypto";
 import type { Job, JobState } from "@prisma/client";
 import { z } from "zod";
@@ -12,6 +13,7 @@ export const submission = z.strictObject({
   priority: z.int().min(-1000).max(1000).default(0),
   runAt: z.iso.datetime().optional(),
   timeoutMs: timeout,
+  retry: retryPolicy.optional(),
   maxAttempts: z.int().min(1).max(20).default(5),
 });
 export type Submission = z.infer<typeof submission>;
@@ -53,6 +55,11 @@ export function fingerprint(value: unknown) {
 export function summary(j: Job) {
   return {
     id: j.id,
+    rootId: j.rootId,
+    parentId: j.parentId,
+    retry:
+      z.object({ retry: retryPolicy.optional() }).parse(j.policy).retry ??
+      retryPolicy.parse({}),
     queueId: j.queueId,
     type: j.handler,
     state: j.state,

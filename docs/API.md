@@ -1,5 +1,14 @@
 # QueueGuard API
 
+## Phase 5 automatic retries
+
+Under /v1, POST /jobs accepts maxAttempts (1-20 including initial execution, default 5) and optional retry object {"strategy":"exponential","baseDelayMs":1000,"maxDelayMs":60000,"jitter":0.2} showing defaults. Strategy also accepts fixed. Both delays are integer milliseconds 1-86400000. Jitter is 0-1, zero disables it. Summaries expose retry, rootId and parentId.
+
+- Worker POST /jobs/:id/fail with {"token":"<claim UUID>","errorCode":"NETWORK_TIMEOUT"} returns 200 and current summary. Use the claiming key. NETWORK_TIMEOUT, DEPENDENCY_UNAVAILABLE, RATE_LIMITED and TIMEOUT retry until exhausted. Only RATE_LIMITED accepts retryAfterMs (same delay range). VALIDATION and PERMANENT go straight to dead. Unknown codes or extra fields return 400. Repeating an accepted token and code returns current state without rescheduling. Wrong owner, conflicting outcome or expired lease returns 409.
+- Reader GET /jobs/:id/attempts returns all attempts for that job in number order, including workerId, createdAt, deadline, endedAt, outcome and errorCode. Tokens are excluded.
+- Operator POST /jobs/:id/retry with {"version":"3","reason":"dependency repaired"} returns 202 with the queued child or the existing child's current summary. Requires the dead parent's current version. Each parent permits one child. The child inherits payload, handler, queue, priority and policy with a fresh budget. Use its ID for subsequent operations.
+- Operator POST /jobs/:id/cancel accepts the same version and reason shape for scheduled, retry_wait and queued jobs. Running or stale requests conflict. Reasons must be 1-500 trimmed characters. These controls use tokens or versions, with no additional idempotency header.
+
 ## Phase 3 queue API
 
 Use /v1 with Authorization bearer credentials. The server stores SHA-256 digests of random 32-byte base64url tokens, resolves tenant and role grants from enabled users and rejects expired or revoked keys. Use TLS in deployment. Each worker key identifies a worker. Keep tokens and payloads out of logs. There is no public key provisioning endpoint. The local helper is development-only.

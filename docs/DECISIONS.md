@@ -1,5 +1,9 @@
 # Phase 0 decisions
 
+## Phase 5 automatic retries
+
+Reuse Job.policy JSON and default absent retry settings on read so legacy submissions keep their request fingerprints. Workers classify failures using a closed list and send no exception text. Persistent transient failures exhaust the budget. Validation errors stop immediately because repeating unchanged input is unlikely to help. A manual retry preserves the original dead letter and attempt numbers. A parent row lock and existing unique tenant/parent constraint prevent multiple child jobs even after a lost HTTP response.
+
 Accepted for design. Runtime validation is pending. See [architecture](ARCHITECTURE.md).
 
 | Decision | Rationale and cost |

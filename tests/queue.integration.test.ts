@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
+
 import { beforeAll, afterAll, it, expect, describe, vi } from "vitest";
 import { pino } from "pino";
 import request from "supertest";
@@ -17,6 +17,8 @@ describe.runIf(process.env.npm_lifecycle_event === "test:integration")(
   () => {
     let stores: ReturnType<typeof openStores>;
     let service: Engine;
+    let time = Date.UTC(2040, 0, 1);
+
     const tenant = randomUUID(),
       worker = randomUUID(),
       logger = pino({ level: "silent" });
@@ -44,7 +46,12 @@ describe.runIf(process.env.npm_lifecycle_event === "test:integration")(
       );
       stores = openStores(config, logger);
       await vi.waitFor(async () => expect(await stores.ready()).toBe(true));
-      service = engine(stores.db, stores.redis, logger);
+      service = engine(
+        stores.db,
+        stores.redis,
+        logger,
+        async () => new Date(time),
+      );
       await service.db.tenant.create({ data: { id: tenant, name: tenant } });
       const user = await service.db.user.create({
         data: {
@@ -58,9 +65,10 @@ describe.runIf(process.env.npm_lifecycle_event === "test:integration")(
         data: {
           tenantId: tenant,
           userId: user.id,
+          id: worker,
           digest: digest(token),
           label: "test",
-          expiresAt: new Date(Date.now() + 60000),
+          expiresAt: new Date(Date.now() + 300000),
         },
       });
     }, 30000);
@@ -100,7 +108,12 @@ describe.runIf(process.env.npm_lifecycle_event === "test:integration")(
       const client = stores.redis.duplicate({ lazyConnect: true });
       try {
         await client.connect();
-        const peer = engine(stores.db, client, logger);
+        const peer = engine(
+          stores.db,
+          client,
+          logger,
+          async () => new Date(time),
+        );
         const q = await queue();
         await service.enqueue(tenant, randomUUID(), input(q.name));
         const job = await service.db.job.findFirstOrThrow({
@@ -142,6 +155,126 @@ describe.runIf(process.env.npm_lifecycle_event === "test:integration")(
       const claim = await service.claim(tenant, q.id, worker);
       expect(claim?.attemptCount).toBe(1);
       await service.acknowledge(tenant, id, worker, claim!.token);
+    });
+
+    it("deduplicates failure and promotion, then succeeds after two temporary failures", async () => {
+      const q = await queue();
+      await service.enqueue(
+        tenant,
+        randomUUID(),
+        input(q.name, { retry: { jitter: 0 } }),
+      );
+      const [ready, delayed] = keys(tenant, q.id);
+      for (const [i, errorCode] of (
+        ["NETWORK_TIMEOUT", "DEPENDENCY_UNAVAILABLE"] as const
+      ).entries()) {
+        const j = (await service.claim(tenant, q.id, worker))!;
+        const report = () =>
+          service.fail(tenant, j.id, worker, { token: j.token, errorCode });
+        await expect(
+          service.fail(tenant, j.id, randomUUID(), {
+            token: j.token,
+            errorCode,
+          }),
+        ).rejects.toMatchObject({ status: 409 });
+        const results = await Promise.all([report(), report()]);
+        expect(results[0]).toEqual(results[1]);
+        expect(await stores.redis.zcard(delayed!)).toBe(1);
+        time += 1000 * 2 ** i - 1;
+        await service.tick();
+        expect(await service.claim(tenant, q.id, worker)).toBeNull();
+        time++;
+        await Promise.all([service.tick(), service.tick()]);
+        expect(await stores.redis.zcard(delayed!)).toBe(0);
+        expect(await stores.redis.zcard(ready!)).toBe(1);
+      }
+      const last = (await service.claim(tenant, q.id, worker))!;
+      expect(last.attemptCount).toBe(3);
+      expect(
+        (await service.acknowledge(tenant, last.id, worker, last.token)).state,
+      ).toBe("succeeded");
+    }, 20000);
+    it("exhausts a persistent failure after crash recovery", async () => {
+      const q = await queue();
+      await service.enqueue(
+        tenant,
+        randomUUID(),
+        input(q.name, {
+          timeoutMs: 1000,
+          maxAttempts: 2,
+          retry: { jitter: 0 },
+        }),
+      );
+      const j = (await service.claim(tenant, q.id, worker))!;
+      time += 1000;
+      await service.tick();
+      await expect(
+        service.fail(tenant, j.id, worker, {
+          token: j.token,
+          errorCode: "TIMEOUT",
+        }),
+      ).rejects.toMatchObject({ status: 409 });
+      time += 1000;
+      await service.tick();
+      const next = (await service.claim(tenant, q.id, worker))!;
+      expect(
+        (
+          await service.fail(tenant, j.id, worker, {
+            token: next.token,
+            errorCode: "DEPENDENCY_UNAVAILABLE",
+          })
+        ).state,
+      ).toBe("dead");
+      expect(
+        await service.db.deadLetterRecord.count({ where: { jobId: j.id } }),
+      ).toBe(1);
+    });
+    it("stops validation failures, replays once and cancels a pending retry", async () => {
+      const q = await queue();
+      await service.enqueue(tenant, randomUUID(), input(q.name));
+      const j = (await service.claim(tenant, q.id, worker))!;
+      const app = request(
+        createApp(readConfig({}), logger, stores.ready, service),
+      );
+      const auth = { Authorization: "Bearer " + token };
+      const path = "/v1/jobs/" + j.id;
+      const dead = await app
+        .post(path + "/fail")
+        .set(auth)
+        .send({ token: j.token, errorCode: "VALIDATION" })
+        .expect(200);
+      expect(dead.body.data.state).toBe("dead");
+      const history = await app
+        .get(path + "/attempts")
+        .set(auth)
+        .expect(200);
+      expect(history.body.data).toMatchObject([
+        { number: 1, outcome: "failed", errorCode: "VALIDATION" },
+      ]);
+      expect(history.text).not.toContain(j.token);
+      const replay = () =>
+        app
+          .post(path + "/retry")
+          .set(auth)
+          .send({
+            version: dead.body.data.version,
+            reason: "corrected dependency",
+          })
+          .expect(202);
+      const [a, b] = await Promise.all([replay(), replay()]);
+      expect(a.body.data.id).toBe(b.body.data.id);
+      const child = (await service.claim(tenant, q.id, worker))!;
+      expect(child.rootId).toBe(j.id);
+      const waiting = await service.fail(tenant, child.id, worker, {
+        token: child.token,
+        errorCode: "RATE_LIMITED",
+        retryAfterMs: 5000,
+      });
+      expect(Date.parse(waiting.dueAt)).toBe(time + 5000);
+      await service.cancel(tenant, child.id, BigInt(waiting.version), "stop");
+      time += 5000;
+      await service.tick();
+      expect(await service.claim(tenant, q.id, worker)).toBeNull();
     });
     afterAll(async () => {
       if (stores) await stores.close();
@@ -197,7 +330,7 @@ describe.runIf(process.env.npm_lifecycle_event === "test:integration")(
         randomUUID(),
         input(q.name, {
           priority: 99,
-          runAt: new Date(Date.now() + 1500).toISOString(),
+          runAt: new Date(time + 1500).toISOString(),
         }),
       );
       for (const priority of [10, 0, -1]) {
@@ -206,7 +339,7 @@ describe.runIf(process.env.npm_lifecycle_event === "test:integration")(
         await service.acknowledge(tenant, job!.id, worker, job!.token);
       }
       expect(await service.claim(tenant, q.id, worker)).toBeNull();
-      await delay(1550);
+      time += 1500;
       await service.tick();
       const j = await service.claim(tenant, q.id, worker);
       expect(j?.priority).toBe(99);
@@ -235,7 +368,7 @@ describe.runIf(process.env.npm_lifecycle_event === "test:integration")(
         input(q.name, { timeoutMs: 1000, maxAttempts: 1 }),
       );
       const j = await service.claim(tenant, q.id, worker);
-      await delay(1100);
+      time += 1000;
       await expect(
         service.acknowledge(tenant, j!.id, worker, j!.token),
       ).rejects.toMatchObject({ status: 409 });
