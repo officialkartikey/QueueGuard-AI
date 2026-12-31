@@ -226,7 +226,20 @@ model OutboxEvent {
   @@index([tenantId, eventId])
 }
 
+enum RecoveryStatus {
+  pending
+  quarantined
+  replayed
+  recovered
+  replay_failed
+  cancelled
+}
+
 model DeadLetterRecord {
+  status          RecoveryStatus           @default(pending)
+  fingerprint     String                   @default(dbgenerated())
+  queueName       String                   @default(dbgenerated())
+  revision        Int                      @default(1)
   id              String                   @id @default(uuid()) @db.Uuid
   createdAt       DateTime                 @default(now()) @db.Timestamptz
   tenantId        String                   @db.Uuid
@@ -235,6 +248,8 @@ model DeadLetterRecord {
   detail          Json
   jobId           String                   @db.Uuid
   job             Job                      @relation("DeadLetterRecordjob", fields: [tenantId, jobId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  @@index([tenantId, fingerprint])
+  @@index([tenantId, status, createdAt, id])
   recommendations RecoveryRecommendation[] @relation("RecoveryRecommendationdeadLetter")
 
   @@unique([tenantId, id])
@@ -261,12 +276,13 @@ model RecoveryRecommendation {
   deadLetter     DeadLetterRecord @relation("RecoveryRecommendationdeadLetter", fields: [tenantId, deadLetterId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
 
   @@unique([tenantId, id])
-  @@unique([tenantId, deadLetterId, model, promptVersion])
+  @@index([tenantId, deadLetterId, createdAt, id], map: "analysis_history")
   @@index([status, nextTryAt])
   @@index([tenantId, deadLetterId])
 }
 
 model AuditLog {
+  @@index([tenantId, targetId, createdAt], map: "AuditLog_dlq_target")
   id        String   @id @default(uuid()) @db.Uuid
   createdAt DateTime @default(now()) @db.Timestamptz
   tenantId  String   @db.Uuid

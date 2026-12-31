@@ -1,3 +1,5 @@
+import { deadLetters } from "./dead-letters.ts";
+import { diagnostic, redact } from "../domain/dead-letter.ts";
 import { retryDelay, type Failure } from "../domain/retry.ts";
 import { randomUUID } from "node:crypto";
 import type { Job, JobState, Prisma, PrismaClient } from "@prisma/client";
@@ -57,6 +59,7 @@ export function engine(
   redis: Redis,
   logger: Logger,
   clock = databaseClock,
+  retentionDays = 30,
 ) {
   const cache = projection(redis);
   async function publish(j: Job) {
@@ -326,7 +329,12 @@ export function engine(
           tenantId: j.tenantId,
           jobId: j.id,
           reason: errorCode,
-          detail: { attempts: j.attemptCount },
+          createdAt: now,
+          detail: {
+            attempts: j.attemptCount,
+            payload: redact(j.payload),
+            ...diagnostic(error),
+          },
         },
       });
     return move(
@@ -374,55 +382,7 @@ export function engine(
     await publish(j);
     return summary(j);
   }
-  async function retry(
-    tenantId: string,
-    parentId: string,
-    version: bigint,
-    reason: string,
-    operator: string,
-  ) {
-    const j = await db.$transaction(async (tx) => {
-      const parent = await lockJob(tx, tenantId, parentId);
-      if (parent.state !== "dead" || parent.version !== version)
-        throw conflict();
-      const existing = await tx.job.findFirst({
-        where: { tenantId, parentId },
-      });
-      if (existing) return existing;
-      const {
-        rootId,
-        queueId,
-        handler,
-        handlerVersion,
-        payload,
-        policy,
-        priority,
-        maxAttempts,
-      } = parent;
-      return record(
-        tx,
-        await tx.job.create({
-          data: {
-            tenantId,
-            parentId,
-            rootId,
-            queueId,
-            handler,
-            handlerVersion,
-            payload: payload as Prisma.InputJsonObject,
-            policy: policy as Prisma.InputJsonObject,
-            priority,
-            maxAttempts,
-            state: "queued",
-            dueAt: await clock(tx),
-          },
-        }),
-        { parentId, reason, operator },
-      );
-    });
-    await publish(j);
-    return summary(j);
-  }
+  const dlq = deadLetters(db, clock, retentionDays, lockJob, record, publish);
   async function advance(tenantId: string, id: string) {
     return db.$transaction(async (tx) => {
       const j = await lockJob(tx, tenantId, id);
@@ -512,6 +472,6 @@ export function engine(
     for (const job of batch) await publish(job);
     cursor = batch.length === 50 ? batch[49]!.id : "";
   }
-  return { db, enqueue, cancel, claim, renew, acknowledge, fail, retry, tick };
+  return { db, enqueue, cancel, claim, renew, acknowledge, fail, dlq, tick };
 }
 export type Engine = ReturnType<typeof engine>;

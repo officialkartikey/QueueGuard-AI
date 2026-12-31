@@ -1,3 +1,4 @@
+import { analysisOptions } from "../adapters/analysis-provider.ts";
 import { engine } from "../services/queue.ts";
 import { pino } from "pino";
 import { createApp } from "../adapters/http/app.ts";
@@ -8,7 +9,13 @@ const config = readConfig(process.env);
 const logger = pino({ level: config.LOG_LEVEL });
 const stores = openStores(readStores(process.env), logger);
 let draining = false;
-const service = engine(stores.db, stores.redis, logger);
+const service = engine(
+  stores.db,
+  stores.redis,
+  logger,
+  undefined,
+  config.DLQ_RETENTION_DAYS,
+);
 let running: Promise<void> | undefined;
 const scheduler = setInterval(() => {
   if (!running)
@@ -24,6 +31,7 @@ const app = createApp(
   logger,
   async () => !draining && (await stores.ready()) && !draining,
   service,
+  analysisOptions(process.env, stores.redis),
 );
 const server = app.listen(config.PORT);
 server.once("listening", () => logger.info({ port: config.PORT }, "Listening"));

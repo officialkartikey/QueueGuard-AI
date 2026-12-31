@@ -1,3 +1,4 @@
+import type { AnalysisOptions } from "../analysis-provider.ts";
 import type { Engine } from "../../services/queue.ts";
 import { routes } from "./routes.ts";
 import express from "express";
@@ -13,6 +14,7 @@ export function createApp(
   logger: Logger,
   isReady: () => boolean | Promise<boolean>,
   service?: Engine,
+  options: AnalysisOptions = { timeoutMs: 5000 },
 ) {
   const app = express();
   app.disable("x-powered-by");
@@ -53,7 +55,7 @@ export function createApp(
       requestId: res.getHeader("X-Request-ID"),
     });
   });
-  if (service) app.use("/v1", routes(service));
+  if (service) app.use("/v1", routes(service, config.DLQ_BULK_LIMIT, options));
   app.use((_req, _res, next) => next(new NotFoundError()));
   app.use(handleErrors(logger));
   return app;

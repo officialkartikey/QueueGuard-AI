@@ -45,3 +45,11 @@ Keep failure and expiry on the same transactional retry path. Preserve rootId ac
 ## Phase 4 worker invariants
 
 Keep managed worker leases bounded by the original attempt deadline. Preserve token fencing and backpressure. Register only reviewed handlers with strict input schemas and cooperative cancellation. Never resolve executable code or webhook destinations from payloads.
+
+## Phase 6 DLQ invariants
+
+Keep replay controls shared across job and DLQ routes. Preserve the original failure, tenant boundary, root identity and unique child. Never expose raw payloads, tokens or exception text in DLQ responses. Retention archives records without deleting evidence.
+
+## Phase 7 analysis invariants
+
+Keep model calls off the queue execution path. Send only allowlisted evidence and treat all provider data as untrusted. Validate advice with strict Zod schemas. Require an explicit operator choice and separate execution. Audit outcomes atomically. Infrastructure changes remain manual.

@@ -93,6 +93,7 @@ export async function runWorker(
         const failed = await service.fail(tenantId, job.id, workerId, {
           token: job.token,
           errorCode,
+          stack: error instanceof Error ? error.stack?.slice(-8192) : undefined,
         });
         context.warn({ errorCode, state: failed.state }, "Execution failed");
         return;

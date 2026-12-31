@@ -1,5 +1,59 @@
 # Testing
 
+## Phase 7 failure analysis and operator recovery
+
+With local stores running and .env configured, use npm.cmd run db:generate, npm.cmd run db:migrate, npm.cmd run db:seed, npm.cmd run build and npm.cmd run start:api for a fresh setup. Stop local processes using the Prisma engine before regeneration on Windows. Skip setup on an updated running API. Leave AI_PROVIDER=rules for local checks.
+
+In a second PowerShell window run the Phase 6 walkthrough below only through the assignment of $path, before quarantine. Then run the following to inspect, approve and execute a retry on that dedicated queue.
+
+```powershell
+$report = Send-QueueGuardDlqPost "$path/analysis" @{}
+$report | ConvertTo-Json -Depth 8
+$control = "recommendations/$($report.id)"
+if ($report.advice.actions -contains 'RETRY_JOB') {
+  Send-QueueGuardDlqPost "$control/approve" @{action='RETRY_JOB';reason='Dependency verified'}
+  Send-QueueGuardDlqPost "$control/execute" @{reason='Ready for replay'}
+  Start-Sleep -Seconds 2
+  $retry = Send-QueueGuardDlqPost $claim @{}
+  if ($retry) { Send-QueueGuardDlqPost "jobs/$($retry.id)/ack" @{token=$retry.token} }
+}
+(Invoke-RestMethod -Uri "$base/$path/analysis" -Headers $headers).data | ConvertTo-Json -Depth 10
+```
+
+Expect a pending report and no child before execution. When at least three similar recent failures exist, rules may suggest INCREASE_BACKOFF instead. Only approve an action after review. Inspect the audit and child outcome in history. Unauthorized calls return 401 or 403. A repeat execution returns 409.
+
+Run npm.cmd test for mocked chat transport, malformed outputs, forbidden fields, timeout with fake timers and local fallback. Run npm.cmd run test:integration for PostgreSQL, Redis, hostile event data, role checks, tenant isolation, approval races, delayed and immediate replay, manual completion, quarantine and recovery history. No real provider key is required.
+
+## Phase 6 dead letters
+
+Use the local .env and Compose services. For a fresh setup run npm.cmd run db:generate, npm.cmd run db:migrate, npm.cmd run db:seed, npm.cmd run build and npm.cmd run start:api. On Windows stop local Node processes using the Prisma DLL before regenerating. Skip startup if the updated API is already running. Use a new dedicated queue with no automatic worker. The following PowerShell uses the HTTP worker protocol to simulate a transient dependency outage followed by a successful replay.
+
+```powershell
+$base = 'http://localhost:3000/v1'
+$key = node --env-file=.env src/main/key.ts
+$headers = @{Authorization="Bearer $key"}
+function Send-QueueGuardDlqPost($path,$body) {
+  (Invoke-RestMethod -Method Post -Uri "$base/$path" -Headers $headers -ContentType application/json -Body ($body | ConvertTo-Json -Depth 6)).data
+}
+$name = 'dlq-' + [guid]::NewGuid().ToString()
+$q = Send-QueueGuardDlqPost 'queues' @{name=$name}
+$headers['Idempotency-Key'] = $name
+$j = Send-QueueGuardDlqPost 'jobs' @{queue=$name;type='data.process';payload=@{values=@(2,4)};maxAttempts=1}
+$claim = "queues/$($q.id)/claim"
+$a = Send-QueueGuardDlqPost $claim @{}
+Send-QueueGuardDlqPost "jobs/$($j.id)/fail" @{token=$a.token;errorCode='DEPENDENCY_UNAVAILABLE'}
+$d = (Invoke-RestMethod -Uri "$base/dead-letters?queue=$name" -Headers $headers).data.items[0]
+$path = "dead-letters/$($d.id)"
+$hold = Send-QueueGuardDlqPost "$path/quarantine" @{version=$d.version;reason='verify dependency'}
+$free = Send-QueueGuardDlqPost "$path/release" @{version=$hold.version;reason='verified'}
+$child = Send-QueueGuardDlqPost "$path/replay" @{version=$free.version;reason='provider restored'}
+$b = Send-QueueGuardDlqPost $claim @{}
+Send-QueueGuardDlqPost "jobs/$($child.id)/ack" @{token=$b.token}
+(Invoke-RestMethod -Uri "$base/$path" -Headers $headers).data | ConvertTo-Json -Depth 8
+```
+
+Expect recovered, a dead original with one failed attempt, masked values, one succeeded child and three audit entries. npm.cmd run test:integration additionally exercises retry exhaustion, concurrent replay, rollback on quarantine, successful bulk deduplication, unknown effects and archive eligibility. npm.cmd test covers redaction and validation.
+
 ## Phase 4 distributed workers
 
 With local .env configured, run docker compose up -d, npm.cmd run db:migrate, npm.cmd run db:seed, npm.cmd run build and npm.cmd run start:api. Use a fresh queue for this walkthrough. In a second PowerShell window run the following.

@@ -15,6 +15,8 @@ const schema = z.object({
   NODE_ENV: z
     .enum(["development", "production", "test"])
     .default("development"),
+  DLQ_BULK_LIMIT: integer("20", 100),
+  DLQ_RETENTION_DAYS: integer("30", 3650),
   PORT: integer("3000", 65535),
   LOG_LEVEL: z
     .enum(["trace", "debug", "info", "warn", "error", "fatal", "silent"])

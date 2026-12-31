@@ -9,6 +9,7 @@ export const retryPolicy = z.strictObject({
 export const failure = z
   .strictObject({
     token: z.uuid(),
+    stack: z.string().max(8192).optional(),
     errorCode: z.enum([
       "NETWORK_TIMEOUT",
       "DEPENDENCY_UNAVAILABLE",

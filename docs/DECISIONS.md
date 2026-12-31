@@ -1,5 +1,17 @@
 # Phase 0 decisions
 
+## Phase 7 failure analysis and operator recovery
+
+Use operator-triggered analysis to control outbound disclosure and cost. Rules are the default. A malformed provider setting must not block queue startup. The model can select predefined classifications, probable cause codes, retry strategies and recovery actions. The server supplies the explanation and computes policy changes. Zod rejects unknown keys, conflicting retry strategies, duplicate actions and confidence outside [0,1]. Validation and permanent failures cannot receive a replay recommendation. Confidence is a heuristic or model estimate, with no calibration guarantee.
+
+An operator explicitly selects one allowed suggestion. A separate execute request commits a single action. The same authorized user may perform both steps. Manual review and concurrency changes require a human outcome report. The API cannot verify an external operator change. There is no model access to shell commands, files, tools, infrastructure or database connections. Stable DLQ fingerprints provide similarity without sharing raw data or requiring an embedding store.
+
+## Phase 6 dead letters
+
+Use a unique child per failed job for replay idempotency across both API generations. Quarantine requires an explicit audited release before new execution. DLQ version guards operator decisions. Direct-child completion updates outcome without changing the accepted replay revision. Bulk replay sorts locks by DLQ UUID, runs a single transaction and restores request order. DLQ_BULK_LIMIT defaults to 20 and permits 1-100. The outbox repairs publication after a partial Redis failure. External delivery remains at least once. Verify ambiguous effects before replay and retain receiver deduplication across the replay window.
+
+Failure grouping excludes payload, worker and free text so token changes and request-specific messages cannot fragment groups. Archive by age and keep original evidence because deletion is outside Phase 6.
+
 ## Phase 4 distributed workers
 
 Reuse the existing queue engine in a trusted worker process to share atomic admission, retry policy and settlement. Store worker presence and renewable ownership in PostgreSQL to keep fencing and attempt updates under one lock. The immutable deadline caps every renewal. A fresh UUID per launch avoids transferring ownership across restarts. Slot-based polling bounds outstanding claims without a prefetch buffer. The fixed handler registry has no dynamic imports, shell execution or payload-selected destinations.

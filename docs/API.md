@@ -1,5 +1,50 @@
 # QueueGuard API
 
+## Phase 7 failure analysis and operator recovery
+
+All paths use /v1 and require an operator credential in the same tenant. Keep operator credentials with human reviewers. Give unattended workers only the worker role. Each analysis is explicitly requested. Use the DLQ record ID from GET /dead-letters.
+
+| Method | Path | Body and result |
+|---|---|---|
+| POST | /dead-letters/:id/analysis | Empty JSON object. Returns 201 and a fresh pending recommendation. No custom prompt or model parameters. |
+| GET | /dead-letters/:id/analysis | Returns 200 with items newest first, nextCursor, decision audit and linked child state. Optional limit 1-100 (default 25) and UUID cursor. |
+| POST | /recommendations/:id/approve | {"action":"RETRY_JOB","reason":"Dependency healthy"} selects one offered action. Approval alone changes no queue state. |
+| POST | /recommendations/:id/reject | {"reason":"Ambiguous delivery"} rejects pending advice permanently. |
+| POST | /recommendations/:id/execute | {"reason":"Verified upstream"} applies the stored approval once. Action overrides are rejected. |
+| POST | /recommendations/:id/complete | {"outcome":"completed","reason":"Verified by operator"} records a manual outcome. Also accepts failed. |
+
+Reasons must be 1-500 trimmed characters. Keep secrets out of audit reasons. Decision endpoints return 200. Invalid bodies return 400, missing credentials 401, insufficient roles 403, foreign IDs 404 and out-of-order requests or blocked actions 409. Execution errors return 500. After a lost response read history to find the committed phase. A stale or unsafe queue action records blocked, requiring fresh analysis before another attempt.
+
+| Approved action | Execution behavior |
+|---|---|
+| RETRY_JOB | Creates a queued child with inherited policy. |
+| INCREASE_BACKOFF | Schedules a child after twice the smaller of the base delay and configured cap, bounded to one day. Switches only the child to exponential with that base and raises its cap if needed. Refuses if no increase is possible. |
+| QUARANTINE_JOB | Applies the existing DLQ quarantine transition. |
+| REDUCE_CONCURRENCY | Opens a manual task. A human changes WORKER_CONCURRENCY and restarts applicable workers if appropriate, then records the outcome. |
+| REQUEST_MANUAL_REVIEW | Opens a manual task for investigation and explicit completion. |
+
+Queued and scheduled phases describe dispatch. Read child.state for the eventual execution result. Manual tasks remain manual_pending until reported. A confidence score never grants approval. Existing direct operator DLQ controls remain independent.
+
+## Phase 6 dead letters
+
+All routes below are under /v1 and require a tenant operator. Failures are scoped by the authenticated key. Missing or foreign records return 404, malformed input returns 400, unauthorized access returns 401 or 403 and unsafe or stale operations return 409. DLQ version is a decimal string separate from the job version.
+
+| Method | Route | Response |
+|---|---|---|
+| GET | /dead-letters | 200 newest first, items and nextCursor |
+| GET | /dead-letters/groups | 200 groups by fingerprint with count, lastFailure and nextCursor |
+| GET | /dead-letters/:id | 200 failure, job summary, redacted payload, error, attempts with worker names and timestamps, direct replay and operator audit |
+| POST | /dead-letters/:id/quarantine | 200 pending to quarantined |
+| POST | /dead-letters/:id/release | 200 quarantined to pending |
+| POST | /dead-letters/:id/replay | 202 child summary |
+| POST | /dead-letters/bulk-replay | 202 items containing child summaries in input order |
+
+Both collection routes accept queue, jobId, errorCode, fingerprint, status, from (inclusive UTC), to (exclusive UTC), scope (active by default, archived or all), limit (1-100, default 25) and cursor. Reuse nextCursor with the same filters. List cursors are record UUIDs and group cursors are fingerprints. Status is pending, quarantined, replayed, recovered, replay_failed or cancelled. Archived is an independent time-based flag.
+
+Single actions take {"version":"1","reason":"provider restored"}. Bulk takes {"items":[{"id":"<DLQ UUID>","version":"1"}],"reason":"provider restored"}. Reasons are trimmed, 1-500 characters and visible to operators in the audit trail. Never include secrets. Duplicate IDs and oversized batches fail validation. Batch state changes commit together. An existing replay returns its current summary on repeat requests with the accepted version. The original /jobs/:id/retry takes a job ID and job version and applies the same safeguards. To retry a failed replay, inspect the child's DLQ record.
+
+Worker /jobs/:id/fail also accepts optional stack up to 8192 characters. Only up to eight line and column locations survive. Messages come from a controlled error catalog. Missing diagnostic frames, including lease expiry, appear as an empty array.
+
 ## Phase 4 distributed workers
 
 Use POST /v1/jobs on a dedicated worker queue. No new HTTP routes are required. Existing HTTP claim clients keep their original full timeout. For standalone workers the job summary deadline shows current lease expiry and GET /v1/jobs/:id/attempts shows the immutable execution deadline. Success event data includes result. Worker UUIDs appear in attempt history.
@@ -68,7 +113,7 @@ Proposed only. JSON over HTTPS under /v1 except probes. Bearer authentication an
 | GET /jobs | reader, optional queue, state, cursor, limit | 200 page of summaries |
 | POST /jobs/:id/cancel | operator, version and reason | 200 updated summary, 409 if running or terminal |
 | GET /dead-letters | operator, queue and pagination optional | 200 page of dead summaries with reasons |
-| GET /dead-letters/:id/analysis | operator, dead ID | 200 {status,recommendation} with nullable advice, 404 if absent |
+| GET /dead-letters/:id/analysis | operator, dead ID | 200 paginated recommendation history as described in Phase 7 |
 | POST /dead-letters/:id/replay | operator, version and reason | 202 child summary, 409 if unsafe or already replayed |
 | GET /metrics | reader, queue and UTC from/to within 24 hours | 200 {asOf,counts,latencyHistogram,live} with nullable live gauges |
 | GET /livez | public, no input | 200 if process responsive |

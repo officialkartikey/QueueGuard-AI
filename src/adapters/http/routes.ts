@@ -1,3 +1,13 @@
+import { analysisService } from "../../services/analysis.ts";
+import type { AnalysisOptions } from "../analysis-provider.ts";
+import { decision, completion, reasonOnly } from "../../domain/analysis.ts";
+import {
+  bulkCommand,
+  command,
+  listQuery,
+  groupQuery,
+} from "../../domain/dead-letter.ts";
+import type { Actor } from "../../services/dead-letters.ts";
 import { failure } from "../../domain/retry.ts";
 import { Router, type RequestHandler } from "express";
 import { JobState } from "@prisma/client";
@@ -14,7 +24,11 @@ function paginate<T extends { id: string }>(rows: T[], limit: number) {
   const items = rows.slice(0, limit);
   return { items, nextCursor: rows.length > limit ? items.at(-1)?.id : null };
 }
-export function routes(engine: Engine) {
+export function routes(
+  engine: Engine,
+  bulkLimit: number,
+  options: AnalysisOptions,
+) {
   const { db } = engine;
   const router = Router();
   const route =
@@ -24,6 +38,7 @@ export function routes(engine: Engine) {
         tenant: string,
         worker: string,
         req: Parameters<RequestHandler>[0],
+        actor: Actor,
       ) => Promise<unknown>,
       status = 200,
     ): RequestHandler =>
@@ -47,7 +62,10 @@ export function routes(engine: Engine) {
         throw new AppError(401, "UNAUTHORIZED", "Invalid credential");
       if (!key.user.roles.includes(role))
         throw new AppError(403, "FORBIDDEN", "Insufficient role");
-      const data = await handler(key.tenantId, key.id, req);
+      const data = await handler(key.tenantId, key.id, req, {
+        userId: key.userId,
+        requestId: String(res.getHeader("X-Request-ID")),
+      });
       if (status === 202 && data && typeof data === "object" && "id" in data)
         res.location("/v1/jobs/" + data.id);
       res.status(status).json({
@@ -217,28 +235,72 @@ export function routes(engine: Engine) {
       ),
     ),
   );
+  const { dlq } = engine;
+  router.get(
+    "/dead-letters",
+    route("operator", (tenant, _, req) =>
+      dlq.list(tenant, listQuery.parse(req.query)),
+    ),
+  );
+  router.get(
+    "/dead-letters/groups",
+    route("operator", (tenant, _, req) =>
+      dlq.groups(tenant, groupQuery.parse(req.query)),
+    ),
+  );
+  router.get(
+    "/dead-letters/:id",
+    route("operator", (tenant, _, req) =>
+      dlq.detail(tenant, z.uuid().parse(req.params.id)),
+    ),
+  );
   router.post(
-    "/jobs/:id/retry",
+    "/dead-letters/bulk-replay",
     route(
       "operator",
-      (tenant, operator, req) => {
-        const { version, reason } = z
-          .strictObject({
-            version: z.string().regex(/^[1-9]\d{0,18}$/),
-            reason: z.string().trim().min(1).max(500),
-          })
-          .parse(req.body);
-        return engine.retry(
-          tenant,
-          z.uuid().parse(req.params.id),
-          BigInt(version),
-          reason,
-          operator,
-        );
+      async (tenant, _, req, actor) => {
+        const { items, reason } = bulkCommand(bulkLimit).parse(req.body);
+        return { items: await dlq.replay(tenant, items, actor, reason) };
       },
       202,
     ),
   );
+  for (const action of ["quarantine", "release"] as const) {
+    router.post(
+      "/dead-letters/:id/" + action,
+      route("operator", (tenant, _, req, actor) => {
+        const { version, reason } = command.parse(req.body);
+        return dlq.quarantine(
+          tenant,
+          { id: z.uuid().parse(req.params.id), version },
+          actor,
+          reason,
+          action,
+        );
+      }),
+    );
+  }
+  for (const path of ["/jobs/:id/retry", "/dead-letters/:id/replay"]) {
+    router.post(
+      path,
+      route(
+        "operator",
+        async (tenant, _, req, actor) => {
+          const { version, reason } = command.parse(req.body);
+          return (
+            await dlq.replay(
+              tenant,
+              [{ id: z.uuid().parse(req.params.id), version }],
+              actor,
+              reason,
+              path.startsWith("/jobs/"),
+            )
+          )[0];
+        },
+        202,
+      ),
+    );
+  }
   router.get(
     "/jobs/:id/attempts",
     route("reader", async (tenantId, _, req) => {
@@ -263,5 +325,54 @@ export function routes(engine: Engine) {
       return job.attempts;
     }),
   );
+
+  const analysis = analysisService(engine, options);
+  const path = "/dead-letters/:id/analysis";
+  router.post(
+    path,
+    route(
+      "operator",
+      (tenant, _, req, actor) => {
+        z.strictObject({}).parse(req.body ?? {});
+        return analysis.request(tenant, z.uuid().parse(req.params.id), actor);
+      },
+      201,
+    ),
+  );
+  router.get(
+    path,
+    route("operator", async (tenant, _, req) => {
+      const { limit, cursor } = z.strictObject(page).parse(req.query);
+      return analysis.history(
+        tenant,
+        z.uuid().parse(req.params.id),
+        limit,
+        cursor,
+      );
+    }),
+  );
+  for (const kind of ["approve", "reject", "execute", "complete"] as const) {
+    router.post(
+      "/recommendations/:id/" + kind,
+      route("operator", (tenant, _, req, actor) => {
+        const id = z.uuid().parse(req.params.id);
+        if (kind === "approve") {
+          const { action, reason } = decision.parse(req.body);
+          return analysis.decide(tenant, id, actor, reason, { kind, action });
+        }
+        if (kind === "complete") {
+          const { outcome, reason } = completion.parse(req.body);
+          return analysis.decide(tenant, id, actor, reason, { kind, outcome });
+        }
+        return analysis.decide(
+          tenant,
+          id,
+          actor,
+          reasonOnly.parse(req.body).reason,
+          { kind },
+        );
+      }),
+    );
+  }
   return router;
 }
